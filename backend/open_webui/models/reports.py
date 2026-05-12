@@ -23,6 +23,7 @@ class ReportDefinition(Base):
     columns = Column(JSON, nullable=True)
     webhook_url = Column(Text, nullable=True)
     recipients = Column(JSON, nullable=True)
+    computed_columns = Column(JSON, nullable=True)
     created_at = Column(BigInteger, nullable=False)
 
 
@@ -36,6 +37,7 @@ class ReportDefinitionModel(BaseModel):
     columns: Optional[list[str]] = None
     webhook_url: Optional[str] = None
     recipients: Optional[list[str]] = None
+    computed_columns: Optional[list[dict]] = None
     created_at: Optional[int] = None
 
 
@@ -57,6 +59,7 @@ class ReportDefinitionTable:
                 columns=form.columns,
                 webhook_url=form.webhook_url,
                 recipients=form.recipients,
+                computed_columns=form.computed_columns,
                 created_at=int(time.time()),
             )
             session.add(row)

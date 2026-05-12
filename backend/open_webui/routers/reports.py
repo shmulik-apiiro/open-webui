@@ -463,6 +463,64 @@ def _resolve_ldap_group(
 
 
 # ---------------------------------------------------------------------------
+# Computed-column evaluation
+# ---------------------------------------------------------------------------
+
+# Formulas run inside eval() with no builtins except this safe set.
+_SAFE_BUILTINS: dict = {
+    'abs': abs, 'bool': bool, 'float': float, 'int': int,
+    'len': len, 'max': max, 'min': min, 'round': round,
+    'str': str, 'sum': sum,
+}
+
+
+def _eval_formula(formula: str, row: dict) -> Any:
+    """Evaluate *formula* as a restricted Python expression with ``row`` in scope.
+
+    ``compile(..., 'eval')`` enforces single-expression mode so statements
+    (``import``, assignments, ``exec``) are rejected at parse time.
+    ``__builtins__`` is replaced with *_SAFE_BUILTINS* so only the listed
+    callables are reachable from within the formula.
+    """
+    code = compile(formula, '<formula>', 'eval')
+    return eval(code, {'__builtins__': _SAFE_BUILTINS}, {'row': row})  # noqa: S307
+
+
+def _apply_computed_columns(
+    rows: list,
+    col_names: list[str],
+    computed_columns: list[dict],
+) -> tuple[list[dict], list[str]]:
+    """Convert *rows* to dicts and append any computed columns.
+
+    Returns ``(row_dicts, extended_col_names)``.  Each column definition must
+    have ``"name"`` and ``"formula"`` keys.  A formula that raises is stored
+    as ``None`` for that row so a single bad value never aborts the export.
+    """
+    row_dicts = [dict(zip(col_names, row)) for row in rows]
+    if not computed_columns:
+        return row_dicts, list(col_names)
+
+    extra_names = [c['name'] for c in computed_columns if c.get('name')]
+    for row_dict in row_dicts:
+        for col_def in computed_columns:
+            name = col_def.get('name', '')
+            formula = col_def.get('formula', '')
+            if not name:
+                continue
+            if not formula:
+                row_dict[name] = None
+                continue
+            try:
+                row_dict[name] = _eval_formula(formula, row_dict)
+            except Exception as exc:
+                log.debug('computed column %r formula error: %s', name, exc)
+                row_dict[name] = None
+
+    return row_dicts, list(col_names) + extra_names
+
+
+# ---------------------------------------------------------------------------
 # Shared: fetch-and-run query helper
 # ---------------------------------------------------------------------------
 
@@ -626,11 +684,14 @@ async def run_report(
 
     col_names, rows = await _execute_report_query(definition, db)
 
-    # Serialize to CSV in-memory
+    # Apply computed columns, then serialize to CSV in-memory.
+    row_dicts, csv_col_names = _apply_computed_columns(
+        rows, col_names, definition.computed_columns or []
+    )
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(col_names)
-    writer.writerows(rows)
+    writer.writerow(csv_col_names)
+    writer.writerows([row[c] for c in csv_col_names] for row in row_dicts)
     csv_bytes = buf.getvalue().encode('utf-8')
 
     # Upload via blocking boto3 call offloaded to the thread pool
