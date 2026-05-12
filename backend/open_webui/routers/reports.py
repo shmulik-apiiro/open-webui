@@ -48,6 +48,9 @@ _PREVIEW_LIMIT = 200
 # Directory under which per-report template files are stored.
 _TEMPLATES_BASE = pathlib.Path('/var/lib/open-webui/reports/templates')
 
+# Directory under which per-report bundle archives are served.
+_BUNDLES_BASE = pathlib.Path('/var/lib/open-webui/reports')
+
 # Only these three filenames are accepted from uploaded template archives.
 _ALLOWED_TEMPLATE_FILES = frozenset({'cover.html', 'logo.png', 'style.css'})
 
@@ -472,3 +475,31 @@ async def create_bundle(
         filename=f'{safe_name}_bundle.tar.gz',
         background=BackgroundTask(os.unlink, tmp_path),
     )
+
+
+@router.get('/{report_id}/bundle/{filename}')
+async def download_bundle(
+    report_id: str,
+    filename: str,
+    db: AsyncSession = Depends(get_async_session),
+    user=Depends(get_admin_user),
+):
+    fetch = await db.execute(
+        select(ReportDefinition).where(ReportDefinition.id == report_id)
+    )
+    if fetch.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Report not found')
+
+    bundle_dir = _BUNDLES_BASE / report_id
+    file_path = (bundle_dir / filename).resolve()
+
+    # Reject any path that escapes the per-report directory (path traversal guard).
+    try:
+        file_path.relative_to(bundle_dir.resolve())
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid filename')
+
+    if not file_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Bundle not found')
+
+    return FileResponse(file_path, media_type='application/gzip', filename=filename)
