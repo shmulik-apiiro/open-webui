@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import csv
 import datetime
@@ -5,6 +6,7 @@ import io
 import ipaddress
 import json
 import logging
+import operator as _op
 import os
 import re
 import tarfile
@@ -172,6 +174,117 @@ def _validate_where_clause(where_clause: str) -> None:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"Unknown column in where_clause: {ident!r}",
             )
+
+
+_SAFE_BINOPS: dict = {
+    ast.Add: _op.add, ast.Sub: _op.sub, ast.Mult: _op.mul,
+    ast.Div: _op.truediv, ast.FloorDiv: _op.floordiv,
+    ast.Mod: _op.mod, ast.Pow: _op.pow,
+}
+_SAFE_UNARYOPS: dict = {ast.USub: _op.neg, ast.UAdd: _op.pos}
+_SAFE_CMPOPS: dict = {
+    ast.Eq: _op.eq, ast.NotEq: _op.ne,
+    ast.Lt: _op.lt, ast.LtE: _op.le,
+    ast.Gt: _op.gt, ast.GtE: _op.ge,
+}
+_SAFE_AST_TYPES: frozenset = frozenset({
+    ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp,
+    ast.Compare, ast.IfExp, ast.Name, ast.Subscript, ast.Constant,
+    ast.Index,  # Python 3.8 compat
+    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+    ast.USub, ast.UAdd, ast.And, ast.Or, ast.Not,
+    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Load,
+})
+_CC_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+
+
+def _assert_safe_formula(formula: str) -> None:
+    try:
+        tree = ast.parse(formula.strip(), mode="eval")
+    except SyntaxError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Formula syntax error: {exc.msg}",
+        ) from exc
+    for node in ast.walk(tree):
+        if type(node) not in _SAFE_AST_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Formula contains disallowed construct: {type(node).__name__}",
+            )
+        if isinstance(node, ast.Name) and node.id != "row":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Formula references unknown name: {node.id!r}",
+            )
+
+
+def _validate_computed_columns(computed_columns: Optional[list]) -> None:
+    if not computed_columns:
+        return
+    for i, cc in enumerate(computed_columns):
+        if not isinstance(cc, dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"computed_columns[{i}] must be an object.",
+            )
+        name = cc.get("name")
+        formula = cc.get("formula")
+        if not isinstance(name, str) or not _CC_NAME_RE.match(name):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"computed_columns[{i}]: 'name' must be a valid identifier.",
+            )
+        if not isinstance(formula, str) or not formula.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"computed_columns[{i}]: 'formula' must be a non-empty string.",
+            )
+        _assert_safe_formula(formula)
+
+
+def _eval_formula_node(node, row: dict):
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.BinOp):
+        return _SAFE_BINOPS[type(node.op)](
+            _eval_formula_node(node.left, row),
+            _eval_formula_node(node.right, row),
+        )
+    if isinstance(node, ast.UnaryOp):
+        return _SAFE_UNARYOPS[type(node.op)](_eval_formula_node(node.operand, row))
+    if isinstance(node, ast.BoolOp):
+        vals = (_eval_formula_node(v, row) for v in node.values)
+        return all(vals) if isinstance(node.op, ast.And) else any(
+            _eval_formula_node(v, row) for v in node.values
+        )
+    if isinstance(node, ast.Compare):
+        left = _eval_formula_node(node.left, row)
+        for op, comp in zip(node.ops, node.comparators):
+            right = _eval_formula_node(comp, row)
+            if not _SAFE_CMPOPS[type(op)](left, right):
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.IfExp):
+        return (
+            _eval_formula_node(node.body, row)
+            if _eval_formula_node(node.test, row)
+            else _eval_formula_node(node.orelse, row)
+        )
+    if isinstance(node, ast.Name):
+        return row
+    if isinstance(node, ast.Subscript):
+        obj = _eval_formula_node(node.value, row)
+        sl = node.slice
+        if isinstance(sl, ast.Index):
+            sl = sl.value
+        return obj.get(_eval_formula_node(sl, row))
+    raise ValueError(f"Unexpected node: {type(node).__name__}")
+
+
+def _eval_formula(formula: str, row: dict):
+    return _eval_formula_node(ast.parse(formula.strip(), mode="eval").body, row)
 
 
 def _validate_columns(columns: Optional[list[str]]) -> list[str]:
@@ -515,8 +628,20 @@ async def run_report(
     keys = list(result.keys())
     rows = [dict(zip(keys, row)) for row in result.fetchall()]
 
+    _validate_computed_columns(definition.computed_columns)
+    computed_keys: list[str] = []
+    if definition.computed_columns:
+        computed_keys = [cc["name"] for cc in definition.computed_columns]
+        for row in rows:
+            for cc in definition.computed_columns:
+                try:
+                    row[cc["name"]] = _eval_formula(cc["formula"], row)
+                except Exception:
+                    log.debug("computed_column eval skipped name=%s", cc["name"])
+                    row[cc["name"]] = None
+
     try:
-        s3_uri = _upload_report_csv(rows, keys, definition.name)
+        s3_uri = _upload_report_csv(rows, keys + computed_keys, definition.name)
     except Exception as exc:
         log.warning("report_run s3 upload failed user_id=%s report_id=%s", user.id, id)
         raise HTTPException(

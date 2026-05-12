@@ -53,6 +53,7 @@ class ReportDefinition(Base):
     columns = Column(JSON, nullable=True)
     webhook_url = Column(Text, nullable=True)
     recipients = Column(Text, nullable=True)
+    computed_columns = Column(JSON, nullable=True)
     created_at = Column(BigInteger, nullable=False)
 
 
@@ -70,6 +71,7 @@ class ReportDefinitionModel(BaseModel):
     columns: Optional[list[str]] = None
     webhook_url: Optional[str] = None
     recipients: Optional[list[str]] = None
+    computed_columns: Optional[list[dict]] = None
     created_at: int
 
 
@@ -78,6 +80,7 @@ class ReportDefinitionForm(BaseModel):
     where_clause: Optional[str] = None
     columns: Optional[list[str]] = None
     webhook_url: Optional[str] = None
+    computed_columns: Optional[list[dict]] = None
 
 
 ####################
@@ -93,6 +96,7 @@ def _to_model(row: ReportDefinition) -> ReportDefinitionModel:
         columns=row.columns,
         webhook_url=row.webhook_url,
         recipients=_decrypt_recipients(row.recipients) if row.recipients else None,
+        computed_columns=row.computed_columns,
         created_at=row.created_at,
     )
 
@@ -113,6 +117,7 @@ class ReportDefinitionTable:
                 columns=form_data.columns,
                 webhook_url=form_data.webhook_url,
                 recipients=None,
+                computed_columns=form_data.computed_columns,
                 created_at=int(time.time()),
             )
             db.add(row)
