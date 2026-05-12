@@ -22,6 +22,7 @@ import httpx
 import requests
 import requests.exceptions
 from botocore.config import Config as BotocoreConfig
+from google.cloud import storage as gcs_storage
 from ldap3 import Connection, NONE, Server, Tls
 from ldap3.utils.conv import escape_filter_chars
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
@@ -32,6 +33,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.config import (
+    GCS_BUCKET_NAME,
+    GOOGLE_APPLICATION_CREDENTIALS_JSON,
     LDAP_APP_DN,
     LDAP_APP_PASSWORD,
     LDAP_ATTRIBUTE_FOR_MAIL,
@@ -42,6 +45,7 @@ from open_webui.config import (
     LDAP_SERVER_PORT,
     LDAP_USE_TLS,
     LDAP_VALIDATE_CERT,
+    REPORTS_STORAGE_BACKEND,
     S3_ACCESS_KEY_ID,
     S3_ADDRESSING_STYLE,
     S3_BUCKET_NAME,
@@ -416,6 +420,29 @@ def _upload_report_csv(rows: list[dict], columns: list[str], report_name: str) -
     return f"s3://{S3_BUCKET_NAME}/{key}"
 
 
+def _upload_report_gcs(rows: list[dict], columns: list[str], report_name: str) -> str:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    csv_bytes = buf.getvalue().encode("utf-8")
+
+    safe_name = _sanitize_s3_name(report_name)
+    key = f"reports/{safe_name}/{int(time.time())}.csv"
+
+    if GOOGLE_APPLICATION_CREDENTIALS_JSON:
+        client = gcs_storage.Client.from_service_account_info(
+            json.loads(GOOGLE_APPLICATION_CREDENTIALS_JSON)
+        )
+    else:
+        client = gcs_storage.Client()
+
+    bucket = client.bucket(GCS_BUCKET_NAME)
+    blob = bucket.blob(key)
+    blob.upload_from_string(csv_bytes, content_type="text/csv")
+    return f"gs://{GCS_BUCKET_NAME}/{key}"
+
+
 ####################
 # Webhook helpers
 ####################
@@ -587,11 +614,18 @@ async def run_report(
     user=Depends(get_admin_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    if not S3_BUCKET_NAME:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="S3 export is not configured on this instance.",
-        )
+    if REPORTS_STORAGE_BACKEND == "gcs":
+        if not GCS_BUCKET_NAME:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="GCS export is not configured on this instance.",
+            )
+    else:
+        if not S3_BUCKET_NAME:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="S3 export is not configured on this instance.",
+            )
 
     definition = await ReportDefinitions.get_by_id(id, db=db)
     if definition is None:
@@ -641,12 +675,15 @@ async def run_report(
                     row[cc["name"]] = None
 
     try:
-        s3_uri = _upload_report_csv(rows, keys + computed_keys, definition.name)
+        if REPORTS_STORAGE_BACKEND == "gcs":
+            s3_uri = _upload_report_gcs(rows, keys + computed_keys, definition.name)
+        else:
+            s3_uri = _upload_report_csv(rows, keys + computed_keys, definition.name)
     except Exception as exc:
-        log.warning("report_run s3 upload failed user_id=%s report_id=%s", user.id, id)
+        log.warning("report_run upload failed user_id=%s report_id=%s", user.id, id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="CSV upload to S3 failed.",
+            detail="CSV upload failed.",
         ) from exc
 
     log.info(
