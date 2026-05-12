@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import tarfile
-import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -18,7 +17,7 @@ import httpx
 import requests
 import requests.exceptions
 from botocore.config import Config as BotocoreConfig
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, field_validator
@@ -46,9 +45,13 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 _TEMPLATES_BASE = DATA_DIR / "reports" / "templates"
+_BUNDLES_BASE = DATA_DIR / "reports"
 _ALLOWED_TEMPLATE_EXTS = frozenset({".html", ".png", ".css"})
 _TEMPLATE_MAX_BYTES = 10 * 1024 * 1024
 _TEMPLATE_MAX_FILES = 20
+
+_SAFE_ID_RE = re.compile(r"^[0-9a-fA-F\-]{1,36}$")
+_SAFE_BUNDLE_FILENAME_RE = re.compile(r"^report_[a-zA-Z0-9_\-]*_[0-9]+\.tar\.gz$")
 
 _template_upload_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=60)
 _bundle_limiter = RateLimiter(redis_client=get_redis_client(), limit=5, window=60)
@@ -557,7 +560,6 @@ async def upload_bundle_templates(
 @router.post("/{id}/bundle")
 async def bundle_report(
     id: str,
-    background_tasks: BackgroundTasks,
     user=Depends(get_admin_user),
     db: AsyncSession = Depends(get_async_session),
 ):
@@ -607,9 +609,11 @@ async def bundle_report(
 
     chart_bytes = _render_chart(rows)
 
-    tmp = tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False)
-    out_path = Path(tmp.name)
-    tmp.close()
+    safe_name = _sanitize_s3_name(definition.name)
+    filename = f"report_{safe_name}_{int(time.time())}.tar.gz"
+    bundle_dir = _BUNDLES_BASE / id
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    out_path = bundle_dir / filename
 
     try:
         with tarfile.open(out_path, "w:gz") as tf:
@@ -630,10 +634,6 @@ async def bundle_report(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Bundle packaging failed.",
         ) from exc
-
-    safe_name = _sanitize_s3_name(definition.name)
-    filename = f"report_{safe_name}_{int(time.time())}.tar.gz"
-    background_tasks.add_task(os.unlink, str(out_path))
 
     log.info("report_bundle complete user_id=%s report_id=%s row_count=%d", user.id, id, len(rows))
 
@@ -683,3 +683,36 @@ async def test_webhook(
     log.info("webhook_test complete user_id=%s status=%d", user.id, resp.status_code)
 
     return WebhookTestResponse(status_code=resp.status_code, body_preview=resp.text[:2048])
+
+
+####################
+# Bundle download endpoint
+####################
+
+@router.get("/{id}/bundle/{filename}")
+async def download_bundle(
+    id: str,
+    filename: str,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if not _SAFE_ID_RE.match(id):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid report ID.")
+    if not _SAFE_BUNDLE_FILENAME_RE.match(filename):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid filename.")
+
+    definition = await ReportDefinitions.get_by_id(id, db=db)
+    if definition is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+
+    resolved_bundle_dir = (_BUNDLES_BASE / id).resolve()
+    candidate = (resolved_bundle_dir / filename).resolve()
+    if candidate.parent != resolved_bundle_dir:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid path.")
+
+    if not candidate.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bundle file not found.")
+
+    log.info("bundle_download user_id=%s report_id=%s filename=%s", user.id, id, filename)
+
+    return FileResponse(str(candidate), media_type="application/gzip", filename=filename)
