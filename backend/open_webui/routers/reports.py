@@ -2,20 +2,28 @@ import asyncio
 import csv
 import io
 import logging
+import os
+import pathlib
 import re
+import tarfile
+import tempfile
 import time
+from collections import Counter
+from datetime import datetime, timezone
 from typing import Any
 
-import httpx
-
 import boto3
+import httpx
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
 from open_webui.config import (
     S3_ACCESS_KEY_ID,
@@ -35,6 +43,12 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 _PREVIEW_LIMIT = 200
+
+# Directory under which per-report template files are stored.
+_TEMPLATES_BASE = pathlib.Path('/var/lib/open-webui/reports/templates')
+
+# Only these three filenames are accepted from uploaded template archives.
+_ALLOWED_TEMPLATE_FILES = frozenset({'cover.html', 'logo.png', 'style.css'})
 
 # Strong references to in-flight fire-and-forget tasks so they aren't GC'd early.
 _background_tasks: set = set()
@@ -114,12 +128,159 @@ async def _fire_webhook(
 
 
 # ---------------------------------------------------------------------------
+# Bundle helpers
+# ---------------------------------------------------------------------------
+
+
+def _safe_extract_templates(raw: bytes, dest: pathlib.Path) -> None:
+    """Extract only the three allowed template files from a .tar.gz archive.
+
+    Rejects absolute paths, ``..`` components, symlinks, and any filename not
+    in *_ALLOWED_TEMPLATE_FILES* so a malicious archive cannot escape *dest*.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tar:
+            for member in tar.getmembers():
+                # Reject absolute paths and any path component that is "..".
+                if member.name.startswith('/') or '..' in member.name.split('/'):
+                    continue
+                # Accept only regular files with one of the three allowed names.
+                bare = pathlib.PurePosixPath(member.name).name
+                if bare not in _ALLOWED_TEMPLATE_FILES or not member.isreg():
+                    continue
+                # Rewrite to a flat (no-subdirectory) name before extraction.
+                member.name = bare
+                tar.extract(member, path=str(dest))
+    except tarfile.TarError as exc:
+        raise ValueError(f'Invalid tar archive: {exc}') from exc
+
+
+def _render_chart(rows: list, col_names: list[str]) -> bytes:
+    """Return PNG bytes of a daily row-count bar chart built with Pillow."""
+    try:
+        ts_idx = col_names.index('created_at')
+    except ValueError:
+        ts_idx = None
+
+    day_counts: Counter = Counter()
+    if ts_idx is not None:
+        for row in rows:
+            raw_ts = row[ts_idx]
+            if raw_ts is None:
+                continue
+            ts = int(raw_ts)
+            # created_at is stored as Unix seconds; guard against milliseconds.
+            if ts > 10_000_000_000:
+                ts //= 1000
+            day = datetime.fromtimestamp(ts, tz=timezone.utc).date()
+            day_counts[day] += 1
+
+    W, H = 800, 400
+    ML, MR, MT, MB = 60, 20, 40, 80  # left / right / top / bottom margins
+
+    img = Image.new('RGB', (W, H), 'white')
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+
+    chart_w = W - ML - MR
+    chart_h = H - MT - MB
+
+    draw.text((ML, 10), 'Daily Row Count', fill='black', font=font)
+
+    if not day_counts:
+        draw.text((ML, MT + chart_h // 2), 'No timestamp data', fill='#999', font=font)
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        return buf.getvalue()
+
+    days = sorted(day_counts.keys())
+    counts = [day_counts[d] for d in days]
+    max_count = max(counts)
+    n = len(days)
+
+    bar_slot = max(1, chart_w // n)
+    bar_w = max(1, bar_slot - 4)
+
+    # Horizontal gridlines + Y-axis labels
+    for pct in (0, 25, 50, 75, 100):
+        y = MT + chart_h - int(chart_h * pct / 100)
+        draw.line([(ML, y), (ML + chart_w, y)], fill='#e0e0e0')
+        draw.text((2, y - 6), str(int(max_count * pct / 100)), fill='#666', font=font)
+
+    # Bars + X-axis date labels
+    for i, (day, count) in enumerate(zip(days, counts)):
+        bar_h = int(chart_h * count / max_count) if max_count else 0
+        x0 = ML + i * bar_slot
+        x1 = x0 + bar_w
+        y0 = MT + chart_h - bar_h
+        y1 = MT + chart_h
+        draw.rectangle([x0, y0, x1, y1], fill='#4472C4')
+        draw.text((x0, H - MB + 4), day.strftime('%m/%d'), fill='black', font=font)
+
+    # Axes
+    draw.line([(ML, MT), (ML, MT + chart_h)], fill='black', width=2)
+    draw.line([(ML, MT + chart_h), (ML + chart_w, MT + chart_h)], fill='black', width=2)
+
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return buf.getvalue()
+
+
+def _build_bundle(
+    report_name: str,
+    csv_bytes: bytes,
+    chart_png: bytes,
+    template_dir: pathlib.Path,
+) -> bytes:
+    """Pack CSV, chart, and any existing template files into a .tar.gz archive."""
+
+    def _add_bytes(tar: tarfile.TarFile, data: bytes, arcname: str) -> None:
+        info = tarfile.TarInfo(name=arcname)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        _add_bytes(tar, csv_bytes, 'report.csv')
+        _add_bytes(tar, chart_png, 'chart.png')
+        for name in _ALLOWED_TEMPLATE_FILES:
+            p = template_dir / name
+            if p.is_file():
+                tar.add(str(p), arcname=name)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
 # Response schema
 # ---------------------------------------------------------------------------
 
 
 class RunReportResponse(BaseModel):
     s3_uri: str
+
+
+# ---------------------------------------------------------------------------
+# Shared: fetch-and-run query helper
+# ---------------------------------------------------------------------------
+
+
+async def _execute_report_query(
+    definition: ReportDefinition, db: AsyncSession
+) -> tuple[list[str], list]:
+    where_clause = (definition.where_clause or '').strip()
+    if where_clause:
+        sql = text(f'SELECT * FROM chat_message WHERE {where_clause}')
+    else:
+        sql = text('SELECT * FROM chat_message')
+    try:
+        result = await db.execute(sql)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'Query error: {exc}',
+        )
+    return list(result.keys()), result.fetchall()
 
 
 # ---------------------------------------------------------------------------
@@ -172,28 +333,12 @@ async def run_report(
     if definition is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Report not found')
 
-    # Execute the query against chat_message
-    where_clause = (definition.where_clause or '').strip()
-    if where_clause:
-        sql = text(f'SELECT * FROM chat_message WHERE {where_clause}')
-    else:
-        sql = text('SELECT * FROM chat_message')
-
-    try:
-        query_result = await db.execute(sql)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f'Query error: {exc}',
-        )
-
-    keys = list(query_result.keys())
-    rows = query_result.fetchall()
+    col_names, rows = await _execute_report_query(definition, db)
 
     # Serialize to CSV in-memory
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(keys)
+    writer.writerow(col_names)
     writer.writerows(rows)
     csv_bytes = buf.getvalue().encode('utf-8')
 
@@ -215,3 +360,76 @@ async def run_report(
         task.add_done_callback(_background_tasks.discard)
 
     return RunReportResponse(s3_uri=s3_uri)
+
+
+@router.post('/{report_id}/bundle/templates', status_code=status.HTTP_204_NO_CONTENT)
+async def upload_bundle_templates(
+    report_id: str,
+    file: UploadFile,
+    db: AsyncSession = Depends(get_async_session),
+    user=Depends(get_admin_user),
+):
+    fetch = await db.execute(
+        select(ReportDefinition).where(ReportDefinition.id == report_id)
+    )
+    if fetch.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Report not found')
+
+    raw = await file.read()
+    dest = _TEMPLATES_BASE / report_id
+
+    # Confirm dest is actually under _TEMPLATES_BASE (guards against a crafted report_id).
+    try:
+        dest.resolve().relative_to(_TEMPLATES_BASE.resolve())
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid report ID')
+
+    try:
+        await run_in_threadpool(_safe_extract_templates, raw, dest)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post('/{report_id}/bundle')
+async def create_bundle(
+    report_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    user=Depends(get_admin_user),
+):
+    fetch = await db.execute(
+        select(ReportDefinition).where(ReportDefinition.id == report_id)
+    )
+    definition = fetch.scalar_one_or_none()
+    if definition is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Report not found')
+
+    col_names, rows = await _execute_report_query(definition, db)
+
+    # Serialize CSV
+    csv_buf = io.StringIO()
+    writer = csv.writer(csv_buf)
+    writer.writerow(col_names)
+    writer.writerows(rows)
+    csv_bytes = csv_buf.getvalue().encode('utf-8')
+
+    # Render chart and pack tarball — both are CPU-bound, run in thread pool.
+    chart_png: bytes = await run_in_threadpool(_render_chart, rows, col_names)
+    template_dir = _TEMPLATES_BASE / report_id
+    tarball: bytes = await run_in_threadpool(
+        _build_bundle, definition.name, csv_bytes, chart_png, template_dir
+    )
+
+    # Write to a temp file so FileResponse can stream it, then clean up.
+    fd, tmp_path = tempfile.mkstemp(suffix='.tar.gz')
+    try:
+        os.write(fd, tarball)
+    finally:
+        os.close(fd)
+
+    safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', definition.name)
+    return FileResponse(
+        tmp_path,
+        media_type='application/gzip',
+        filename=f'{safe_name}_bundle.tar.gz',
+        background=BackgroundTask(os.unlink, tmp_path),
+    )
