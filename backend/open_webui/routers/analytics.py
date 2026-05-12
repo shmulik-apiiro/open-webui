@@ -1,9 +1,12 @@
-from typing import Optional
+from typing import Optional, Union
 from datetime import datetime, timedelta
 from collections import defaultdict
 import logging
-from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+import time
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, field_validator
+from sqlalchemy import text
 
 from open_webui.models.chat_messages import ChatMessages, ChatMessageModel
 from open_webui.models.chats import Chats
@@ -440,3 +443,116 @@ async def get_model_overview(
     tags = [TagEntry(tag=tag, count=count) for tag, count in sorted(tag_counts.items(), key=lambda x: -x[1])[:10]]
 
     return ModelOverviewResponse(history=history, tags=tags)
+
+
+####################
+# Ad-hoc Query
+####################
+
+# Allowlists — only these identifiers may appear in generated SQL.
+_ALLOWED_TABLES: dict[str, list[str]] = {
+    "feedback": ["id", "user_id", "version", "type", "created_at", "updated_at"],
+    "chat_messages": ["id", "chat_id", "user_id", "role", "model_id", "created_at", "updated_at"],
+}
+_ALLOWED_OPERATORS = frozenset({"=", "!=", "<", ">", "<=", ">="})
+_QUERY_MAX_LIMIT = 1000
+
+# In-memory rate limiter: 10 requests per 60 s per admin user.
+_rate_store: dict[str, list[float]] = defaultdict(list)
+_RATE_WINDOW = 60
+_RATE_MAX = 10
+
+
+def _check_rate_limit(user_id: str) -> None:
+    now = time.monotonic()
+    window_start = now - _RATE_WINDOW
+    _rate_store[user_id] = [t for t in _rate_store[user_id] if t > window_start]
+    if len(_rate_store[user_id]) >= _RATE_MAX:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again later.")
+    _rate_store[user_id].append(now)
+
+
+class FilterCondition(BaseModel):
+    column: str
+    operator: str
+    value: Union[str, int, float]
+
+    @field_validator("operator")
+    @classmethod
+    def validate_operator(cls, v: str) -> str:
+        if v not in _ALLOWED_OPERATORS:
+            raise ValueError(f"Operator must be one of {sorted(_ALLOWED_OPERATORS)}")
+        return v
+
+
+class QueryFilters(BaseModel):
+    table: str
+    conditions: list[FilterCondition] = []
+    limit: int = 100
+
+    @field_validator("table")
+    @classmethod
+    def validate_table(cls, v: str) -> str:
+        if v not in _ALLOWED_TABLES:
+            raise ValueError(f"Table must be one of {sorted(_ALLOWED_TABLES)}")
+        return v
+
+    @field_validator("limit")
+    @classmethod
+    def clamp_limit(cls, v: int) -> int:
+        return max(1, min(v, _QUERY_MAX_LIMIT))
+
+
+class QueryRequest(BaseModel):
+    filters: QueryFilters
+
+
+@router.post("/query")
+async def run_ad_hoc_query(
+    body: QueryRequest,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+) -> list[dict]:
+    """Run a structured ad-hoc SELECT against feedback or chat_messages (admin only)."""
+    _check_rate_limit(user.id)
+
+    filters = body.filters
+    allowed_cols = _ALLOWED_TABLES[filters.table]
+
+    # Validate every requested column against the allowlist before building SQL.
+    for cond in filters.conditions:
+        if cond.column not in allowed_cols:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Column '{cond.column}' is not permitted for table '{filters.table}'.",
+            )
+
+    # Build query from allowlisted identifiers; bind all user-supplied values.
+    select_cols = ", ".join(allowed_cols)
+    # table name and column names are allowlist-validated — safe to interpolate.
+    where_parts: list[str] = []
+    params: dict[str, Union[str, int, float]] = {}
+    for idx, cond in enumerate(filters.conditions):
+        param_key = f"p{idx}"
+        where_parts.append(f"{cond.column} {cond.operator} :{param_key}")
+        params[param_key] = cond.value
+
+    sql = f"SELECT {select_cols} FROM {filters.table}"
+    if where_parts:
+        sql += " WHERE " + " AND ".join(where_parts)
+    sql += " LIMIT :limit_val"
+    params["limit_val"] = filters.limit
+
+    log.info(
+        "analytics.query: admin=%s table=%s conditions=%d limit=%d",
+        user.id,
+        filters.table,
+        len(filters.conditions),
+        filters.limit,
+    )
+
+    result = await db.execute(text(sql), params)
+    rows = result.mappings().all()
+
+    log.info("analytics.query: admin=%s returned %d rows", user.id, len(rows))
+    return [dict(row) for row in rows]
