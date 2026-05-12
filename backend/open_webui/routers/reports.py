@@ -1,11 +1,15 @@
+import asyncio
 import csv
 import io
+import ipaddress
 import logging
 import re
 import time
+import urllib.parse
 from typing import Optional
 
 import boto3
+import httpx
 from botocore.config import Config as BotocoreConfig
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, field_validator
@@ -252,6 +256,63 @@ def _upload_report_csv(rows: list[dict], columns: list[str], report_name: str) -
 
 
 ####################
+# Webhook helpers
+####################
+
+_BLOCKED_NETWORKS = [
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+]
+
+
+def _validate_webhook_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="webhook_url must use HTTPS.",
+        )
+    host = parsed.hostname
+    if not host:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="webhook_url has no valid hostname.",
+        )
+    try:
+        addr = ipaddress.ip_address(host)
+        if any(addr in net for net in _BLOCKED_NETWORKS):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="webhook_url must not target a private or reserved address.",
+            )
+    except ValueError:
+        pass  # hostname, not an IP literal
+
+
+async def _fire_webhook(report_id: str, webhook_url: str, payload: dict) -> None:
+    try:
+        async with httpx.AsyncClient(verify=True, follow_redirects=True, timeout=10.0) as client:
+            resp = await client.post(webhook_url, json=payload)
+            if resp.status_code >= 400:
+                log.warning(
+                    "report_webhook non-2xx report_id=%s status=%d",
+                    report_id,
+                    resp.status_code,
+                )
+    except Exception as exc:
+        log.warning("report_webhook dispatch failed report_id=%s error=%s", report_id, exc)
+
+
+####################
 # Run endpoint
 ####################
 
@@ -323,5 +384,20 @@ async def run_report(
         len(rows),
         s3_uri,
     )
+
+    if definition.webhook_url:
+        _validate_webhook_url(definition.webhook_url)
+        asyncio.create_task(
+            _fire_webhook(
+                id,
+                definition.webhook_url,
+                {
+                    "report_id": id,
+                    "name": definition.name,
+                    "s3_uri": s3_uri,
+                    "row_count": len(rows),
+                },
+            )
+        )
 
     return ReportRunResponse(s3_uri=s3_uri, row_count=len(rows))

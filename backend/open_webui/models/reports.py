@@ -21,6 +21,7 @@ class ReportDefinition(Base):
     name = Column(Text, nullable=False)
     where_clause = Column(Text, nullable=True)
     columns = Column(JSON, nullable=True)
+    webhook_url = Column(Text, nullable=True)
     created_at = Column(BigInteger, nullable=False)
 
 
@@ -36,6 +37,7 @@ class ReportDefinitionModel(BaseModel):
     name: str
     where_clause: Optional[str] = None
     columns: Optional[list[str]] = None
+    webhook_url: Optional[str] = None
     created_at: int
 
 
@@ -43,6 +45,7 @@ class ReportDefinitionForm(BaseModel):
     name: str
     where_clause: Optional[str] = None
     columns: Optional[list[str]] = None
+    webhook_url: Optional[str] = None
 
 
 ####################
@@ -63,6 +66,7 @@ class ReportDefinitionTable:
                 name=form_data.name,
                 where_clause=form_data.where_clause,
                 columns=form_data.columns,
+                webhook_url=form_data.webhook_url,
                 created_at=int(time.time()),
             )
             row = ReportDefinition(**record.model_dump())
