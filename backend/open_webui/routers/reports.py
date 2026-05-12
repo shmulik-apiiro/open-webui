@@ -3,12 +3,14 @@ import csv
 import datetime
 import io
 import ipaddress
+import json
 import logging
 import os
 import re
 import tarfile
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 from ssl import PROTOCOL_TLS
 from typing import Optional
@@ -48,7 +50,7 @@ from open_webui.config import (
 )
 from open_webui.env import DATA_DIR
 from open_webui.internal.db import get_async_session
-from open_webui.models.reports import ReportDefinitionForm, ReportDefinitions
+from open_webui.models.reports import ReportDefinitionForm, ReportDefinitions, ReportImportFiles
 from open_webui.utils.auth import get_admin_user
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.redis import get_redis_client
@@ -70,6 +72,14 @@ _GROUP_CN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _.,-]{0,127}$")
 _template_upload_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=60)
 _bundle_limiter = RateLimiter(redis_client=get_redis_client(), limit=5, window=60)
 _webhook_test_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=60)
+_import_limiter = RateLimiter(redis_client=get_redis_client(), limit=3, window=60)
+
+_IMPORTS_BASE = DATA_DIR / "reports" / "imports"
+_IMPORT_MAX_BYTES = 100 * 1024 * 1024
+_IMPORT_ALLOWED_SUBDIRS: dict[str, frozenset[str]] = {
+    "csv_outputs": frozenset({".csv"}),
+    "templates": _ALLOWED_TEMPLATE_EXTS,
+}
 
 ####################
 # Security: allowed columns and WHERE clause validation
@@ -855,3 +865,237 @@ async def download_bundle(
     log.info("bundle_download user_id=%s report_id=%s filename=%s", user.id, id, filename)
 
     return FileResponse(str(candidate), media_type="application/gzip", filename=filename)
+
+
+####################
+# Import helpers
+####################
+
+def _safe_extract_import(raw: bytes, target_dir: Path) -> dict[str, list[Path]]:
+    buf = io.BytesIO(raw)
+    try:
+        tf = tarfile.open(fileobj=buf, mode="r:gz")
+    except tarfile.TarError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Not a valid .tar.gz archive.",
+        ) from exc
+
+    extracted: dict[str, list[Path]] = {"definitions": [], "csv": [], "templates": []}
+
+    with tf:
+        members = tf.getmembers()
+        if len(members) > 1000:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Archive exceeds maximum file count (1000).",
+            )
+
+        resolved_target = target_dir.resolve()
+
+        for member in members:
+            if not member.isreg():
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Archive must contain only regular files.",
+                )
+
+            raw_parts = Path(member.name).parts
+            if any(p == ".." for p in raw_parts):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Archive contains path traversal.",
+                )
+            parts = tuple(p for p in raw_parts if p not in (".", "/"))
+            if not parts:
+                continue
+
+            if parts == ("report_definitions.json",):
+                dest_dir = target_dir
+                dest = (dest_dir / "report_definitions.json").resolve()
+                dest_key = "definitions"
+            elif len(parts) == 2 and parts[0] in _IMPORT_ALLOWED_SUBDIRS:
+                folder, filename = parts
+                if not filename or filename.startswith("."):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=f"Unsafe filename in {folder}/",
+                    )
+                ext = Path(filename).suffix.lower()
+                if ext not in _IMPORT_ALLOWED_SUBDIRS[folder]:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=f"Disallowed file type in {folder}/: {ext!r}",
+                    )
+                dest_dir = target_dir / folder
+                dest = (dest_dir / filename).resolve()
+                dest_key = "csv" if folder == "csv_outputs" else "templates"
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Unexpected path in archive: {member.name!r}",
+                )
+
+            if dest.parent != (dest_dir.resolve() if dest_dir != target_dir else resolved_target):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Archive contains path traversal attempt.",
+                )
+
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                continue
+            with open(dest, "wb") as out:
+                out.write(fobj.read())
+            extracted[dest_key].append(dest)
+
+    return extracted
+
+
+def _parse_definition_json(path: Path) -> list[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="report_definitions.json is not valid JSON.",
+        ) from exc
+
+    if not isinstance(data, list):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="report_definitions.json must be a JSON array.",
+        )
+
+    validated = []
+    for i, entry in enumerate(data):
+        if not isinstance(entry, dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Definition at index {i} is not an object.",
+            )
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Definition at index {i}: 'name' must be a non-empty string.",
+            )
+        where_clause = entry.get("where_clause")
+        if where_clause is not None and not isinstance(where_clause, str):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Definition at index {i}: 'where_clause' must be a string.",
+            )
+        columns = entry.get("columns")
+        if columns is not None and (
+            not isinstance(columns, list) or not all(isinstance(c, str) for c in columns)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Definition at index {i}: 'columns' must be a list of strings.",
+            )
+        webhook_url = entry.get("webhook_url")
+        if webhook_url is not None and not isinstance(webhook_url, str):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Definition at index {i}: 'webhook_url' must be a string.",
+            )
+        validated.append(
+            {
+                "name": name.strip(),
+                "where_clause": where_clause,
+                "columns": columns,
+                "webhook_url": webhook_url,
+            }
+        )
+    return validated
+
+
+####################
+# Import endpoint
+####################
+
+class ImportResponse(BaseModel):
+    import_id: str
+    definitions_imported: int
+    files_registered: int
+
+
+@router.post("/import", response_model=ImportResponse)
+async def import_reports(
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if _import_limiter.is_limited(user.id):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many requests.")
+
+    raw = await file.read()
+    if len(raw) > _IMPORT_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Import archive must not exceed {_IMPORT_MAX_BYTES // (1024 * 1024)} MB.",
+        )
+
+    import_id = str(uuid.uuid4())
+    target_dir = _IMPORTS_BASE / import_id
+
+    log.info("report_import start user_id=%s import_id=%s", user.id, import_id)
+
+    extracted = _safe_extract_import(raw, target_dir)
+
+    definitions_path = target_dir / "report_definitions.json"
+    if not definitions_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Archive must contain report_definitions.json.",
+        )
+
+    raw_defs = _parse_definition_json(definitions_path)
+
+    for i, d in enumerate(raw_defs):
+        try:
+            _validate_where_clause(d.get("where_clause") or "")
+            _validate_columns(d.get("columns"))
+            if d.get("webhook_url"):
+                _validate_webhook_url(d["webhook_url"])
+        except HTTPException as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Definition at index {i}: {exc.detail}",
+            ) from exc
+
+    definition_ids: list[str] = []
+    for d in raw_defs:
+        form = ReportDefinitionForm(
+            name=d["name"],
+            where_clause=d.get("where_clause"),
+            columns=d.get("columns"),
+            webhook_url=d.get("webhook_url"),
+        )
+        record = await ReportDefinitions.insert(user.id, form, db=db)
+        definition_ids.append(record.id)
+
+    csv_paths = extracted.get("csv", [])
+    for csv_path in csv_paths:
+        await ReportImportFiles.insert(
+            import_id=import_id,
+            original_filename=csv_path.name,
+            stored_path=str(csv_path),
+            db=db,
+        )
+
+    log.info(
+        "report_import complete user_id=%s import_id=%s definitions=%d csv_files=%d",
+        user.id,
+        import_id,
+        len(definition_ids),
+        len(csv_paths),
+    )
+
+    return ImportResponse(
+        import_id=import_id,
+        definitions_imported=len(definition_ids),
+        files_registered=len(csv_paths),
+    )
