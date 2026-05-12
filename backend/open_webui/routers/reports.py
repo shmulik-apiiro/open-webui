@@ -15,6 +15,8 @@ from typing import Optional
 
 import boto3
 import httpx
+import requests
+import requests.exceptions
 from botocore.config import Config as BotocoreConfig
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
@@ -50,6 +52,7 @@ _TEMPLATE_MAX_FILES = 20
 
 _template_upload_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=60)
 _bundle_limiter = RateLimiter(redis_client=get_redis_client(), limit=5, window=60)
+_webhook_test_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=60)
 
 ####################
 # Security: allowed columns and WHERE clause validation
@@ -635,3 +638,48 @@ async def bundle_report(
     log.info("report_bundle complete user_id=%s report_id=%s row_count=%d", user.id, id, len(rows))
 
     return FileResponse(str(out_path), media_type="application/gzip", filename=filename)
+
+
+####################
+# Webhook test endpoint
+####################
+
+class WebhookTestRequest(BaseModel):
+    target_url: str
+    sample_payload: Optional[dict] = None
+
+
+class WebhookTestResponse(BaseModel):
+    status_code: int
+    body_preview: str
+
+
+@router.post("/webhook/test", response_model=WebhookTestResponse)
+async def test_webhook(
+    form_data: WebhookTestRequest,
+    user=Depends(get_admin_user),
+):
+    if _webhook_test_limiter.is_limited(user.id):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many requests.")
+
+    _validate_webhook_url(form_data.target_url)
+
+    log.info("webhook_test user_id=%s", user.id)
+
+    try:
+        resp = requests.post(
+            form_data.target_url,
+            json=form_data.sample_payload,
+            timeout=10,
+            verify=True,
+            allow_redirects=True,
+        )
+    except requests.exceptions.Timeout:
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail="Webhook target timed out.")
+    except requests.exceptions.RequestException as exc:
+        log.warning("webhook_test failed user_id=%s error=%s", user.id, type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Webhook request failed.")
+
+    log.info("webhook_test complete user_id=%s status=%d", user.id, resp.status_code)
+
+    return WebhookTestResponse(status_code=resp.status_code, body_preview=resp.text[:2048])
