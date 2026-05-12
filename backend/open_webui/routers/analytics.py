@@ -1,9 +1,11 @@
-from typing import Optional
+from typing import Any, Optional
 from datetime import datetime, timedelta
 from collections import defaultdict
 import logging
-from fastapi import APIRouter, Depends, Query
+import re
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy import text
 
 from open_webui.models.chat_messages import ChatMessages, ChatMessageModel
 from open_webui.models.chats import Chats
@@ -46,6 +48,17 @@ class UserAnalyticsEntry(BaseModel):
 
 class UserAnalyticsResponse(BaseModel):
     users: list[UserAnalyticsEntry]
+
+
+class AuditSearchEntry(BaseModel):
+    id: str
+    chat_id: str
+    user_id: str
+    role: str
+    model_id: Optional[str] = None
+    content: Optional[Any] = None
+    created_at: int
+    updated_at: int
 
 
 ####################
@@ -110,6 +123,75 @@ async def get_user_analytics(
         )
 
     return UserAnalyticsResponse(users=users)
+
+
+_AUDIT_USER_ID_RE = re.compile(r'^[a-zA-Z0-9_\-]{1,128}$')
+_AUDIT_MODEL_RE = re.compile(r'^[a-zA-Z0-9_.:\-/]{1,256}$')
+_AUDIT_SEARCH_QUERY_MAX_LEN = 500
+
+
+@router.get('/audit-search', response_model=list[AuditSearchEntry])
+async def audit_search(
+    user_id: Optional[str] = Query(None, description='Filter by user ID'),
+    model: Optional[str] = Query(None, description='Filter by model ID'),
+    search_query: Optional[str] = Query(None, description='Full-text search against message content'),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Search the chat message audit log by user, model, and/or content."""
+
+    if user_id is not None and not _AUDIT_USER_ID_RE.match(user_id):
+        raise HTTPException(status_code=422, detail='Invalid user_id format')
+
+    if model is not None and not _AUDIT_MODEL_RE.match(model):
+        raise HTTPException(status_code=422, detail='Invalid model format')
+
+    if search_query is not None:
+        if len(search_query) > _AUDIT_SEARCH_QUERY_MAX_LEN:
+            raise HTTPException(
+                status_code=422,
+                detail=f'search_query exceeds maximum length of {_AUDIT_SEARCH_QUERY_MAX_LEN}',
+            )
+        if '\x00' in search_query:
+            raise HTTPException(status_code=422, detail='search_query contains invalid characters')
+
+    sql = (
+        'SELECT id, chat_id, user_id, role, model_id, content, created_at, updated_at '
+        'FROM chat_message WHERE 1=1'
+    )
+    params: dict = {}
+
+    if user_id is not None:
+        sql += ' AND user_id = :user_id'
+        params['user_id'] = user_id
+
+    if model is not None:
+        sql += ' AND model_id = :model_id'
+        params['model_id'] = model
+
+    if search_query is not None:
+        sql += ' AND CAST(content AS TEXT) LIKE :search_pattern'
+        params['search_pattern'] = f'%{search_query}%'
+
+    sql += ' ORDER BY created_at DESC LIMIT :limit OFFSET :skip'
+    params['limit'] = limit
+    params['skip'] = skip
+
+    log.info(
+        'audit-search: requester=%s filters=[has_user_id=%s has_model=%s has_search=%s] limit=%d skip=%d',
+        user.id,
+        user_id is not None,
+        model is not None,
+        search_query is not None,
+        limit,
+        skip,
+    )
+
+    result = await db.execute(text(sql), params)
+    rows = result.mappings().all()
+    return [AuditSearchEntry(**dict(row)) for row in rows]
 
 
 @router.get('/messages', response_model=list[ChatMessageModel])
