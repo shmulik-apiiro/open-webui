@@ -14,6 +14,7 @@ from typing import Any
 
 import boto3
 import httpx
+import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
@@ -252,12 +253,33 @@ def _build_bundle(
 
 
 # ---------------------------------------------------------------------------
-# Response schema
+# Response schemas
 # ---------------------------------------------------------------------------
 
 
 class RunReportResponse(BaseModel):
     s3_uri: str
+
+
+class WebhookTestRequest(BaseModel):
+    target_url: str
+    sample_payload: dict | None = None
+
+
+class WebhookTestResponse(BaseModel):
+    status_code: int
+    body: str
+
+
+# ---------------------------------------------------------------------------
+# Webhook test helper (synchronous — returns round-trip result to caller)
+# ---------------------------------------------------------------------------
+
+
+def _post_webhook_test(target_url: str, payload: dict) -> tuple[int, str]:
+    resp = requests.post(target_url, json=payload, timeout=10, allow_redirects=True)
+    body = resp.content[:2048].decode('utf-8', errors='replace')
+    return resp.status_code, body
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +333,23 @@ async def preview_report(
 
     keys = list(result.keys())
     return [dict(zip(keys, row)) for row in result.fetchall()]
+
+
+@router.post('/webhook/test', response_model=WebhookTestResponse)
+async def test_webhook(
+    form: WebhookTestRequest,
+    user=Depends(get_admin_user),
+):
+    try:
+        status_code, body = await run_in_threadpool(
+            _post_webhook_test, form.target_url, form.sample_payload or {}
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f'Webhook request failed: {exc}',
+        )
+    return WebhookTestResponse(status_code=status_code, body=body)
 
 
 @router.post('/{report_id}/run', response_model=RunReportResponse)
