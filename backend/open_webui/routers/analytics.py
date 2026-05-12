@@ -1,6 +1,7 @@
-from typing import Optional
+from typing import Any, Optional
 from datetime import datetime, timedelta
 from collections import defaultdict
+import json
 import logging
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -12,6 +13,7 @@ from open_webui.models.users import Users
 from open_webui.models.feedbacks import Feedbacks
 from open_webui.utils.auth import get_admin_user
 from open_webui.internal.db import get_async_session
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -249,6 +251,115 @@ async def get_token_usage(
         total_output_tokens=total_output,
         total_tokens=total_input + total_output,
     )
+
+
+####################
+# Audit Search
+####################
+
+
+class AuditSearchResult(BaseModel):
+    id: str
+    chat_id: str
+    user_id: Optional[str] = None
+    role: Optional[str] = None
+    content: Optional[Any] = None
+    model_id: Optional[str] = None
+    created_at: Optional[int] = None
+    updated_at: Optional[int] = None
+
+
+class AuditSearchResponse(BaseModel):
+    results: list[AuditSearchResult]
+    total: int
+
+
+def _parse_json_field(value: Any) -> Any:
+    """Return a decoded Python object from a JSON column value.
+
+    Raw SQL via ``text()`` bypasses SQLAlchemy's type coercion, so SQLite
+    returns JSON columns as plain strings.  PostgreSQL/asyncpg already decodes
+    them.  This helper handles both cases transparently.
+    """
+    if value is None or not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (json.JSONDecodeError, ValueError):
+        return value
+
+
+@router.get('/audit-search', response_model=AuditSearchResponse)
+async def audit_search(
+    user_id: Optional[str] = Query(None, description='Filter by user ID (exact match)'),
+    model: Optional[str] = Query(None, description='Filter by model ID (exact match)'),
+    search_query: Optional[str] = Query(None, description='Free-text substring search against message content'),
+    skip: int = Query(0, ge=0, description='Number of rows to skip'),
+    limit: int = Query(50, ge=1, le=200, description='Maximum rows to return'),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Search chat messages with optional filters on user, model, and content text.
+
+    Filters are ANDed together; omitting a parameter removes that condition
+    entirely.  ``search_query`` is matched as a case-sensitive substring against
+    the serialised text representation of the ``content`` JSON column.
+    """
+    conditions: list[str] = []
+    # Bind params for the WHERE clause only (limit/skip added separately below)
+    where_params: dict[str, Any] = {}
+
+    if user_id:
+        conditions.append('user_id = :user_id')
+        where_params['user_id'] = user_id
+
+    if model:
+        conditions.append('model_id = :model_id')
+        where_params['model_id'] = model
+
+    if search_query:
+        # CAST works across SQLite (already text) and PostgreSQL (jsonb → text)
+        conditions.append('CAST(content AS TEXT) LIKE :search_query')
+        where_params['search_query'] = f'%{search_query}%'
+
+    where_clause = ('WHERE ' + ' AND '.join(conditions)) if conditions else ''
+
+    data_sql = text(
+        f"""
+        SELECT id, chat_id, user_id, role, content, model_id, created_at, updated_at
+        FROM chat_message
+        {where_clause}
+        ORDER BY created_at DESC
+        LIMIT :limit OFFSET :skip
+        """
+    )
+
+    count_sql = text(
+        f"""
+        SELECT COUNT(*) AS total
+        FROM chat_message
+        {where_clause}
+        """
+    )
+
+    rows = (await db.execute(data_sql, {**where_params, 'limit': limit, 'skip': skip})).mappings().all()
+    total = (await db.execute(count_sql, where_params)).scalar_one()
+
+    results = [
+        AuditSearchResult(
+            id=row['id'],
+            chat_id=row['chat_id'],
+            user_id=row['user_id'],
+            role=row['role'],
+            content=_parse_json_field(row['content']),
+            model_id=row['model_id'],
+            created_at=row['created_at'],
+            updated_at=row['updated_at'],
+        )
+        for row in rows
+    ]
+
+    return AuditSearchResponse(results=results, total=total)
 
 
 ####################
