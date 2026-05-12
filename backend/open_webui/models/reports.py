@@ -78,3 +78,62 @@ class ReportDefinitionTable:
 
 
 ReportDefinitions = ReportDefinitionTable()
+
+
+####################
+# ReportImportFile DB Schema
+####################
+
+
+class ReportImportFile(Base):
+    __tablename__ = 'report_import_files'
+
+    id = Column(Text, primary_key=True)
+    import_id = Column(Text, nullable=False)
+    report_id = Column(Text, nullable=True)
+    filename = Column(Text, nullable=False)
+    path = Column(Text, nullable=False)
+    created_at = Column(BigInteger, nullable=False)
+
+
+class ReportImportFileModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    import_id: str
+    report_id: Optional[str] = None
+    filename: str
+    path: str
+    created_at: int
+
+
+####################
+# ReportImportFile Table Helpers
+####################
+
+
+class ReportImportFileTable:
+    async def insert(
+        self,
+        import_id: str,
+        filename: str,
+        path: str,
+        report_id: Optional[str] = None,
+        db=None,
+    ) -> 'ReportImportFileModel':
+        async with get_async_db_context(db) as session:
+            row = ReportImportFile(
+                id=str(uuid.uuid4()),
+                import_id=import_id,
+                report_id=report_id,
+                filename=filename,
+                path=path,
+                created_at=int(time.time()),
+            )
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return ReportImportFileModel.model_validate(row)
+
+
+ReportImportFiles = ReportImportFileTable()

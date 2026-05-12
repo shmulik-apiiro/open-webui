@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import io
+import json
 import logging
 import os
 import pathlib
@@ -8,6 +9,7 @@ import re
 import tarfile
 import tempfile
 import time
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from ssl import CERT_NONE, CERT_REQUIRED, PROTOCOL_TLS
@@ -39,7 +41,12 @@ from open_webui.config import (
     S3_USE_ACCELERATE_ENDPOINT,
 )
 from open_webui.internal.db import get_async_session
-from open_webui.models.reports import ReportDefinition, ReportDefinitionModel
+from open_webui.models.reports import (
+    ReportDefinition,
+    ReportDefinitionModel,
+    ReportDefinitions,
+    ReportImportFiles,
+)
 from open_webui.utils.auth import get_admin_user
 
 log = logging.getLogger(__name__)
@@ -158,6 +165,64 @@ def _safe_extract_templates(raw: bytes, dest: pathlib.Path) -> None:
                     continue
                 # Rewrite to a flat (no-subdirectory) name before extraction.
                 member.name = bare
+                tar.extract(member, path=str(dest))
+    except tarfile.TarError as exc:
+        raise ValueError(f'Invalid tar archive: {exc}') from exc
+
+
+def _classify_member(parts: tuple[str, ...]) -> str | None:
+    """Return the normalised arcname for an archive member, or ``None`` to skip.
+
+    Accepts both flat layouts (``report_definitions.json`` at the root) and
+    archives wrapped in a single leading directory, e.g. those produced by
+    ``tar -czf export.tar.gz export/``.  Only one level of stripping is
+    attempted so deeper nesting is still rejected.
+    """
+    for offset in (0, 1):
+        p = parts[offset:]
+        if not p:
+            continue
+        if p == ('report_definitions.json',):
+            return 'report_definitions.json'
+        if len(p) == 2 and p[0] == 'csv_outputs' and p[1].endswith('.csv'):
+            return f'csv_outputs/{p[1]}'
+        if len(p) == 2 and p[0] == 'templates' and p[1] in _ALLOWED_TEMPLATE_FILES:
+            return f'templates/{p[1]}'
+    return None
+
+
+def _safe_extract_import(raw: bytes, dest: pathlib.Path) -> None:
+    """Unpack an import archive into *dest* with strict path validation.
+
+    Only three categories of member are extracted:
+    * ``report_definitions.json`` — the definition manifest
+    * ``csv_outputs/<name>.csv`` — previous report outputs
+    * ``templates/<name>`` — one of the three allowed branding files
+
+    Absolute paths, ``..`` components, symlinks, device nodes, and anything
+    that would land outside *dest* are silently dropped.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / 'csv_outputs').mkdir(exist_ok=True)
+    (dest / 'templates').mkdir(exist_ok=True)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tar:
+            for member in tar.getmembers():
+                if member.name.startswith('/') or '..' in member.name.split('/'):
+                    continue
+                if not member.isreg():
+                    continue
+                parts = tuple(pathlib.PurePosixPath(member.name).parts)
+                arcname = _classify_member(parts)
+                if arcname is None:
+                    continue
+                # Belt-and-suspenders: confirm resolved destination stays inside dest.
+                out = (dest / arcname).resolve()
+                try:
+                    out.relative_to(dest.resolve())
+                except ValueError:
+                    continue
+                member.name = arcname
                 tar.extract(member, path=str(dest))
     except tarfile.TarError as exc:
         raise ValueError(f'Invalid tar archive: {exc}') from exc
@@ -283,6 +348,12 @@ class ResolveRecipientsRequest(BaseModel):
 
 class ResolveRecipientsResponse(BaseModel):
     emails: list[str]
+
+
+class ImportReportResponse(BaseModel):
+    import_id: str
+    definitions_imported: int
+    csv_files_registered: int
 
 
 # ---------------------------------------------------------------------------
@@ -459,6 +530,78 @@ async def test_webhook(
             detail=f'Webhook request failed: {exc}',
         )
     return WebhookTestResponse(status_code=status_code, body=body)
+
+
+@router.post('/import', response_model=ImportReportResponse)
+async def import_reports(
+    file: UploadFile,
+    db: AsyncSession = Depends(get_async_session),
+    user=Depends(get_admin_user),
+):
+    import_id = str(uuid.uuid4())
+    dest = pathlib.Path('/var/lib/open-webui/reports/imports') / import_id
+
+    raw = await file.read()
+    try:
+        await run_in_threadpool(_safe_extract_import, raw, dest)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    json_path = dest / 'report_definitions.json'
+    if not json_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='report_definitions.json not found in archive',
+        )
+
+    try:
+        definitions_data = json.loads(json_path.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f'report_definitions.json is not valid JSON: {exc}',
+        )
+
+    if not isinstance(definitions_data, list):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='report_definitions.json must contain a JSON array',
+        )
+
+    definitions_imported = 0
+    for raw_def in definitions_data:
+        if not isinstance(raw_def, dict):
+            continue
+        try:
+            form = ReportDefinitionModel(**raw_def)
+        except Exception as exc:
+            log.warning('Skipping invalid report definition %r: %s', raw_def.get('name'), exc)
+            continue
+        try:
+            await ReportDefinitions.insert(user.id, form)
+            definitions_imported += 1
+        except Exception as exc:
+            log.warning('Failed to insert report definition %r: %s', raw_def.get('name'), exc)
+
+    csv_files_registered = 0
+    csv_dir = dest / 'csv_outputs'
+    if csv_dir.is_dir():
+        for csv_path in sorted(csv_dir.glob('*.csv')):
+            try:
+                await ReportImportFiles.insert(
+                    import_id=import_id,
+                    filename=csv_path.name,
+                    path=str(csv_path),
+                )
+                csv_files_registered += 1
+            except Exception as exc:
+                log.warning('Failed to register CSV %s: %s', csv_path.name, exc)
+
+    return ImportReportResponse(
+        import_id=import_id,
+        definitions_imported=definitions_imported,
+        csv_files_registered=csv_files_registered,
+    )
 
 
 @router.post('/{report_id}/run', response_model=RunReportResponse)
