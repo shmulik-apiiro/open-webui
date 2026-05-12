@@ -18,6 +18,8 @@ from typing import Any
 import boto3
 import httpx
 import requests
+from google.cloud import storage as gcs_storage
+from google.cloud.exceptions import GoogleCloudError as GCSError
 from ldap3 import BASE, Connection, NONE as LDAP_GET_INFO_NONE, Server, Tls
 from ldap3.utils.conv import escape_filter_chars
 from botocore.config import Config
@@ -32,6 +34,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
 from open_webui.config import (
+    GCS_BUCKET_NAME,
+    REPORTS_STORAGE_BACKEND,
     S3_ACCESS_KEY_ID,
     S3_ADDRESSING_STYLE,
     S3_BUCKET_NAME,
@@ -114,6 +118,30 @@ def _upload_report_csv(report_name: str, csv_bytes: bytes) -> str:
     except ClientError as exc:
         raise RuntimeError(f'S3 upload failed: {exc}')
     return f's3://{S3_BUCKET_NAME}/{key}'
+
+
+def _upload_report_gcs(report_name: str, csv_bytes: bytes) -> str:
+    """Upload *csv_bytes* to GCS and return the ``gs://`` URI."""
+    safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', report_name)
+    key = f'reports/{safe_name}/{int(time.time())}.csv'
+    try:
+        client = gcs_storage.Client()
+        bucket = client.bucket(GCS_BUCKET_NAME)
+        blob = bucket.blob(key)
+        blob.upload_from_string(csv_bytes, content_type='text/csv')
+    except GCSError as exc:
+        raise RuntimeError(f'GCS upload failed: {exc}')
+    return f'gs://{GCS_BUCKET_NAME}/{key}'
+
+
+def _upload_report(report_name: str, csv_bytes: bytes) -> str:
+    """Dispatch to the configured storage backend and return the storage URI."""
+    backend = (REPORTS_STORAGE_BACKEND or 's3').lower()
+    if backend == 's3':
+        return _upload_report_csv(report_name, csv_bytes)
+    if backend == 'gcs':
+        return _upload_report_gcs(report_name, csv_bytes)
+    raise ValueError(f'Unknown REPORTS_STORAGE_BACKEND: {backend!r}')
 
 
 # ---------------------------------------------------------------------------
@@ -329,7 +357,7 @@ def _build_bundle(
 
 
 class RunReportResponse(BaseModel):
-    s3_uri: str
+    storage_uri: str
 
 
 class WebhookTestRequest(BaseModel):
@@ -668,10 +696,16 @@ async def run_report(
     db: AsyncSession = Depends(get_async_session),
     user=Depends(get_admin_user),
 ):
-    if not S3_BUCKET_NAME:
+    backend = (REPORTS_STORAGE_BACKEND or 's3').lower()
+    if backend == 's3' and not S3_BUCKET_NAME:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail='S3 storage is not configured',
+        )
+    if backend == 'gcs' and not GCS_BUCKET_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='GCS storage is not configured',
         )
 
     # Fetch saved definition
@@ -694,10 +728,9 @@ async def run_report(
     writer.writerows([row[c] for c in csv_col_names] for row in row_dicts)
     csv_bytes = buf.getvalue().encode('utf-8')
 
-    # Upload via blocking boto3 call offloaded to the thread pool
     try:
-        s3_uri = await run_in_threadpool(_upload_report_csv, definition.name, csv_bytes)
-    except RuntimeError as exc:
+        storage_uri = await run_in_threadpool(_upload_report, definition.name, csv_bytes)
+    except (RuntimeError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
@@ -706,12 +739,12 @@ async def run_report(
     webhook_url = (definition.webhook_url or '').strip()
     if webhook_url:
         task = asyncio.create_task(
-            _fire_webhook(webhook_url, report_id, definition.name, s3_uri, len(rows))
+            _fire_webhook(webhook_url, report_id, definition.name, storage_uri, len(rows))
         )
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
 
-    return RunReportResponse(s3_uri=s3_uri)
+    return RunReportResponse(storage_uri=storage_uri)
 
 
 @router.post('/{report_id}/bundle/templates', status_code=status.HTTP_204_NO_CONTENT)
