@@ -3,7 +3,7 @@ import uuid
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import BigInteger, Column, Text, JSON
+from sqlalchemy import BigInteger, Column, Text, JSON, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.internal.db import Base, get_async_db_context
@@ -70,6 +70,14 @@ class ReportDefinitionTable:
             await db.commit()
             await db.refresh(row)
             return ReportDefinitionModel.model_validate(row)
+
+    async def get_by_id(
+        self, id: str, db: Optional[AsyncSession] = None
+    ) -> Optional["ReportDefinitionModel"]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(select(ReportDefinition).filter_by(id=id))
+            row = result.scalars().first()
+            return ReportDefinitionModel.model_validate(row) if row else None
 
 
 ReportDefinitions = ReportDefinitionTable()

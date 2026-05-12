@@ -1,14 +1,28 @@
+import csv
+import io
 import logging
 import re
+import time
 from typing import Optional
 
+import boto3
+from botocore.config import Config as BotocoreConfig
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from open_webui.config import (
+    S3_ACCESS_KEY_ID,
+    S3_ADDRESSING_STYLE,
+    S3_BUCKET_NAME,
+    S3_ENDPOINT_URL,
+    S3_REGION_NAME,
+    S3_SECRET_ACCESS_KEY,
+    S3_USE_ACCELERATE_ENDPOINT,
+)
 from open_webui.internal.db import get_async_session
-from open_webui.models.reports import ReportDefinitionForm
+from open_webui.models.reports import ReportDefinitionForm, ReportDefinitions
 from open_webui.utils.auth import get_admin_user
 
 log = logging.getLogger(__name__)
@@ -180,3 +194,134 @@ async def preview_report(
     rows = [dict(zip(keys, row)) for row in result.fetchall()]
 
     return ReportPreviewResponse(columns=keys, rows=rows, total=len(rows))
+
+
+####################
+# S3 helpers
+####################
+
+def _make_s3_client():
+    config = BotocoreConfig(
+        s3={
+            "use_accelerate_endpoint": S3_USE_ACCELERATE_ENDPOINT,
+            "addressing_style": S3_ADDRESSING_STYLE,
+        },
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+        connect_timeout=5,
+        read_timeout=30,
+    )
+    if S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY:
+        return boto3.client(
+            "s3",
+            region_name=S3_REGION_NAME,
+            endpoint_url=S3_ENDPOINT_URL,
+            aws_access_key_id=S3_ACCESS_KEY_ID,
+            aws_secret_access_key=S3_SECRET_ACCESS_KEY,
+            config=config,
+        )
+    return boto3.client(
+        "s3",
+        region_name=S3_REGION_NAME,
+        endpoint_url=S3_ENDPOINT_URL,
+        config=config,
+    )
+
+
+def _sanitize_s3_name(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_\-]", "_", name)[:128]
+
+
+def _upload_report_csv(rows: list[dict], columns: list[str], report_name: str) -> str:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    csv_bytes = buf.getvalue().encode("utf-8")
+
+    safe_name = _sanitize_s3_name(report_name)
+    key = f"reports/{safe_name}/{int(time.time())}.csv"
+
+    _make_s3_client().put_object(
+        Bucket=S3_BUCKET_NAME,
+        Key=key,
+        Body=csv_bytes,
+        ContentType="text/csv",
+    )
+    return f"s3://{S3_BUCKET_NAME}/{key}"
+
+
+####################
+# Run endpoint
+####################
+
+class ReportRunResponse(BaseModel):
+    s3_uri: str
+    row_count: int
+
+
+@router.post("/{id}/run", response_model=ReportRunResponse)
+async def run_report(
+    id: str,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if not S3_BUCKET_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="S3 export is not configured on this instance.",
+        )
+
+    definition = await ReportDefinitions.get_by_id(id, db=db)
+    if definition is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+
+    _validate_where_clause(definition.where_clause or "")
+    safe_columns = _validate_columns(definition.columns)
+
+    col_list = ", ".join(safe_columns)
+    where_sql = (
+        f"WHERE {definition.where_clause.strip()}"
+        if definition.where_clause and definition.where_clause.strip()
+        else ""
+    )
+    sql = text(f"SELECT {col_list} FROM chat_message {where_sql}")  # noqa: S608
+
+    log.info(
+        "report_run user_id=%s report_id=%s name=%r columns=%r where_clause=[REDACTED]",
+        user.id,
+        id,
+        definition.name,
+        safe_columns,
+    )
+
+    try:
+        result = await db.execute(sql)
+    except Exception as exc:
+        log.warning("report_run query failed user_id=%s report_id=%s error=%s", user.id, id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Query execution failed. Check the report's where_clause syntax.",
+        ) from exc
+
+    keys = list(result.keys())
+    rows = [dict(zip(keys, row)) for row in result.fetchall()]
+
+    try:
+        s3_uri = _upload_report_csv(rows, keys, definition.name)
+    except Exception as exc:
+        log.warning("report_run s3 upload failed user_id=%s report_id=%s", user.id, id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="CSV upload to S3 failed.",
+        ) from exc
+
+    log.info(
+        "report_run complete user_id=%s report_id=%s row_count=%d s3_uri=%s",
+        user.id,
+        id,
+        len(rows),
+        s3_uri,
+    )
+
+    return ReportRunResponse(s3_uri=s3_uri, row_count=len(rows))
