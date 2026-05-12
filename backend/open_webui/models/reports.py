@@ -1,12 +1,42 @@
+import base64
+import hashlib
+import json
 import time
 import uuid
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from cryptography.fernet import Fernet
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, Column, Text, JSON, select
+from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from open_webui.env import WEBUI_SECRET_KEY
 from open_webui.internal.db import Base, get_async_db_context
+
+
+####################
+# Encryption helpers for recipients
+####################
+
+def _recipients_fernet() -> Fernet:
+    key = WEBUI_SECRET_KEY or ""
+    if len(key) != 44:
+        key = base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest())
+    else:
+        key = key.encode()
+    return Fernet(key)
+
+
+def _encrypt_recipients(mails: list[str]) -> str:
+    return _recipients_fernet().encrypt(json.dumps(mails).encode()).decode()
+
+
+def _decrypt_recipients(encrypted: str) -> Optional[list[str]]:
+    try:
+        return json.loads(_recipients_fernet().decrypt(encrypted.encode()))
+    except Exception:
+        return None
 
 
 ####################
@@ -22,6 +52,7 @@ class ReportDefinition(Base):
     where_clause = Column(Text, nullable=True)
     columns = Column(JSON, nullable=True)
     webhook_url = Column(Text, nullable=True)
+    recipients = Column(Text, nullable=True)
     created_at = Column(BigInteger, nullable=False)
 
 
@@ -38,6 +69,7 @@ class ReportDefinitionModel(BaseModel):
     where_clause: Optional[str] = None
     columns: Optional[list[str]] = None
     webhook_url: Optional[str] = None
+    recipients: Optional[list[str]] = None
     created_at: int
 
 
@@ -52,6 +84,19 @@ class ReportDefinitionForm(BaseModel):
 # Table Operations
 ####################
 
+def _to_model(row: ReportDefinition) -> ReportDefinitionModel:
+    return ReportDefinitionModel(
+        id=row.id,
+        user_id=row.user_id,
+        name=row.name,
+        where_clause=row.where_clause,
+        columns=row.columns,
+        webhook_url=row.webhook_url,
+        recipients=_decrypt_recipients(row.recipients) if row.recipients else None,
+        created_at=row.created_at,
+    )
+
+
 class ReportDefinitionTable:
     async def insert(
         self,
@@ -60,28 +105,39 @@ class ReportDefinitionTable:
         db: Optional[AsyncSession] = None,
     ) -> Optional[ReportDefinitionModel]:
         async with get_async_db_context(db) as db:
-            record = ReportDefinitionModel(
+            row = ReportDefinition(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
                 name=form_data.name,
                 where_clause=form_data.where_clause,
                 columns=form_data.columns,
                 webhook_url=form_data.webhook_url,
+                recipients=None,
                 created_at=int(time.time()),
             )
-            row = ReportDefinition(**record.model_dump())
             db.add(row)
             await db.commit()
             await db.refresh(row)
-            return ReportDefinitionModel.model_validate(row)
+            return _to_model(row)
 
     async def get_by_id(
         self, id: str, db: Optional[AsyncSession] = None
-    ) -> Optional["ReportDefinitionModel"]:
+    ) -> Optional[ReportDefinitionModel]:
         async with get_async_db_context(db) as db:
             result = await db.execute(select(ReportDefinition).filter_by(id=id))
             row = result.scalars().first()
-            return ReportDefinitionModel.model_validate(row) if row else None
+            return _to_model(row) if row else None
+
+    async def update_recipients(
+        self, id: str, mails: list[str], db: Optional[AsyncSession] = None
+    ) -> None:
+        async with get_async_db_context(db) as db:
+            await db.execute(
+                sa_update(ReportDefinition)
+                .where(ReportDefinition.id == id)
+                .values(recipients=_encrypt_recipients(mails))
+            )
+            await db.commit()
 
 
 ReportDefinitions = ReportDefinitionTable()

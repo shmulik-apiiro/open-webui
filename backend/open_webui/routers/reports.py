@@ -10,6 +10,7 @@ import tarfile
 import time
 import urllib.parse
 from pathlib import Path
+from ssl import PROTOCOL_TLS
 from typing import Optional
 
 import boto3
@@ -17,6 +18,8 @@ import httpx
 import requests
 import requests.exceptions
 from botocore.config import Config as BotocoreConfig
+from ldap3 import Connection, NONE, Server, Tls
+from ldap3.utils.conv import escape_filter_chars
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from PIL import Image, ImageDraw
@@ -25,6 +28,16 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.config import (
+    LDAP_APP_DN,
+    LDAP_APP_PASSWORD,
+    LDAP_ATTRIBUTE_FOR_MAIL,
+    LDAP_CA_CERT_FILE,
+    LDAP_CIPHERS,
+    LDAP_SEARCH_BASE,
+    LDAP_SERVER_HOST,
+    LDAP_SERVER_PORT,
+    LDAP_USE_TLS,
+    LDAP_VALIDATE_CERT,
     S3_ACCESS_KEY_ID,
     S3_ADDRESSING_STYLE,
     S3_BUCKET_NAME,
@@ -52,6 +65,7 @@ _TEMPLATE_MAX_FILES = 20
 
 _SAFE_ID_RE = re.compile(r"^[0-9a-fA-F\-]{1,36}$")
 _SAFE_BUNDLE_FILENAME_RE = re.compile(r"^report_[a-zA-Z0-9_\-]*_[0-9]+\.tar\.gz$")
+_GROUP_CN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _.,-]{0,127}$")
 
 _template_upload_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=60)
 _bundle_limiter = RateLimiter(redis_client=get_redis_client(), limit=5, window=60)
@@ -683,6 +697,131 @@ async def test_webhook(
     log.info("webhook_test complete user_id=%s status=%d", user.id, resp.status_code)
 
     return WebhookTestResponse(status_code=resp.status_code, body_preview=resp.text[:2048])
+
+
+####################
+# LDAP recipient resolution
+####################
+
+def _validate_group_cn(cn: str) -> None:
+    if not _GROUP_CN_RE.match(cn):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="group_cn contains invalid characters.",
+        )
+
+
+async def _resolve_ldap_group_members(group_cn: str) -> list[str]:
+    tls = Tls(
+        validate=LDAP_VALIDATE_CERT,
+        version=PROTOCOL_TLS,
+        ca_certs_file=LDAP_CA_CERT_FILE if LDAP_CA_CERT_FILE else None,
+        ciphers=LDAP_CIPHERS,
+    )
+    server = Server(
+        host=LDAP_SERVER_HOST,
+        port=LDAP_SERVER_PORT,
+        get_info=NONE,
+        use_ssl=LDAP_USE_TLS,
+        tls=tls,
+    )
+    conn = Connection(
+        server,
+        LDAP_APP_DN,
+        LDAP_APP_PASSWORD,
+        auto_bind="NONE",
+        authentication="SIMPLE" if LDAP_APP_DN else "ANONYMOUS",
+    )
+
+    if not await asyncio.to_thread(conn.bind):
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="LDAP bind failed.")
+
+    try:
+        escaped = escape_filter_chars(group_cn)
+        found = await asyncio.to_thread(
+            conn.search,
+            search_base=LDAP_SEARCH_BASE,
+            search_filter=f"(cn={escaped})",
+            attributes=["member", "uniqueMember"],
+        )
+        if not found or not conn.entries:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="LDAP group not found.")
+
+        group = conn.entries[0]
+        member_dns: list[str] = []
+        for attr in ("member", "uniqueMember"):
+            try:
+                vals = group[attr].values
+                if vals:
+                    member_dns = list(vals)
+                    break
+            except Exception:
+                pass
+
+        mails: list[str] = []
+        for dn in member_dns[:500]:
+            ok = await asyncio.to_thread(
+                conn.search,
+                search_base=dn,
+                search_filter="(objectClass=*)",
+                search_scope="BASE",
+                attributes=[LDAP_ATTRIBUTE_FOR_MAIL],
+            )
+            if ok and conn.entries:
+                try:
+                    mail = conn.entries[0][LDAP_ATTRIBUTE_FOR_MAIL].value
+                    if mail:
+                        mails.append(mail)
+                except Exception:
+                    pass
+
+        return mails
+    finally:
+        await asyncio.to_thread(conn.unbind)
+
+
+class RecipientResolveRequest(BaseModel):
+    group_cn: str
+
+
+class RecipientResolveResponse(BaseModel):
+    recipients: list[str]
+    count: int
+
+
+@router.post("/{id}/recipients/resolve", response_model=RecipientResolveResponse)
+async def resolve_recipients(
+    id: str,
+    form_data: RecipientResolveRequest,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    _validate_group_cn(form_data.group_cn)
+
+    definition = await ReportDefinitions.get_by_id(id, db=db)
+    if definition is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+
+    log.info("recipients_resolve user_id=%s report_id=%s", user.id, id)
+
+    try:
+        mails = await _resolve_ldap_group_members(form_data.group_cn)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.warning(
+            "recipients_resolve ldap_error user_id=%s report_id=%s error=%s",
+            user.id,
+            id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="LDAP query failed.")
+
+    await ReportDefinitions.update_recipients(id, mails, db=db)
+
+    log.info("recipients_resolve complete user_id=%s report_id=%s count=%d", user.id, id, len(mails))
+
+    return RecipientResolveResponse(recipients=mails, count=len(mails))
 
 
 ####################
