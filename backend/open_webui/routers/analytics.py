@@ -2,8 +2,9 @@ from typing import Optional
 from datetime import datetime, timedelta
 from collections import defaultdict
 import logging
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy import text
 
 from open_webui.models.chat_messages import ChatMessages, ChatMessageModel
 from open_webui.models.chats import Chats
@@ -440,3 +441,55 @@ async def get_model_overview(
     tags = [TagEntry(tag=tag, count=count) for tag, count in sorted(tag_counts.items(), key=lambda x: -x[1])[:10]]
 
     return ModelOverviewResponse(history=history, tags=tags)
+
+
+####################
+# Ad-hoc Query
+####################
+
+_QUERY_BASE = """
+SELECT
+    cm.id,
+    cm.chat_id,
+    cm.user_id,
+    cm.role,
+    cm.model_id,
+    cm.created_at,
+    fb.id          AS feedback_id,
+    fb.type        AS feedback_type,
+    fb.data ->> 'rating'  AS rating,
+    fb.data ->> 'reason'  AS reason,
+    fb.data ->> 'comment' AS comment,
+    fb.created_at         AS feedback_created_at
+FROM chat_message cm
+LEFT JOIN feedback fb ON fb.meta ->> 'message_id' = cm.id
+"""
+
+
+class QueryFilters(BaseModel):
+    where: str
+
+
+class QueryRequest(BaseModel):
+    filters: QueryFilters
+
+
+@router.post('/query')
+async def run_ad_hoc_query(
+    body: QueryRequest,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+) -> list[dict]:
+    """Execute an ad-hoc read-only query against chat_message and feedback."""
+    where_clause = body.filters.where.strip()
+    if not where_clause:
+        raise HTTPException(status_code=400, detail='filters.where must not be empty')
+
+    sql = text(f"{_QUERY_BASE.strip()} WHERE {where_clause}")
+    try:
+        result = await db.execute(sql)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    keys = list(result.keys())
+    return [dict(zip(keys, row)) for row in result.fetchall()]
