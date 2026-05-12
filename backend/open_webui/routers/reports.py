@@ -10,19 +10,22 @@ import tempfile
 import time
 from collections import Counter
 from datetime import datetime, timezone
+from ssl import CERT_NONE, CERT_REQUIRED, PROTOCOL_TLS
 from typing import Any
 
 import boto3
 import httpx
 import requests
+from ldap3 import BASE, Connection, NONE as LDAP_GET_INFO_NONE, Server, Tls
+from ldap3.utils.conv import escape_filter_chars
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
@@ -274,6 +277,14 @@ class WebhookTestResponse(BaseModel):
     body: str
 
 
+class ResolveRecipientsRequest(BaseModel):
+    group_cn: str
+
+
+class ResolveRecipientsResponse(BaseModel):
+    emails: list[str]
+
+
 # ---------------------------------------------------------------------------
 # Webhook test helper (synchronous — returns round-trip result to caller)
 # ---------------------------------------------------------------------------
@@ -283,6 +294,101 @@ def _post_webhook_test(target_url: str, payload: dict) -> tuple[int, str]:
     resp = requests.post(target_url, json=payload, timeout=10, allow_redirects=True)
     body = resp.content[:2048].decode('utf-8', errors='replace')
     return resp.status_code, body
+
+
+# ---------------------------------------------------------------------------
+# LDAP group resolver (synchronous — runs in thread pool)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_ldap_group(
+    group_cn: str,
+    host: str,
+    port: int,
+    use_tls: bool,
+    validate_cert: int,
+    ca_cert_file: str,
+    ciphers: str,
+    app_dn: str,
+    app_password: str,
+    search_base: str,
+    mail_attr: str,
+    username_attr: str,
+) -> list[str]:
+    """Return the *mail_attr* values for every member of an LDAP group.
+
+    Handles ``member``/``uniqueMember`` (DN-valued) and ``memberUid``
+    (UID-valued, posixGroup style) in a single pass.
+    """
+    tls = Tls(
+        validate=validate_cert,
+        version=PROTOCOL_TLS,
+        ca_certs_file=ca_cert_file or None,
+        ciphers=ciphers or 'ALL',
+    )
+    server = Server(host=host, port=port, get_info=LDAP_GET_INFO_NONE, use_ssl=use_tls, tls=tls)
+    conn = Connection(
+        server,
+        app_dn,
+        app_password,
+        auto_bind='NONE',
+        authentication='SIMPLE' if app_dn else 'ANONYMOUS',
+    )
+    if not conn.bind():
+        raise RuntimeError('LDAP bind failed')
+
+    found = conn.search(
+        search_base=search_base,
+        search_filter=f'(cn={escape_filter_chars(group_cn)})',
+        attributes=['member', 'uniqueMember', 'memberUid'],
+    )
+    if not found or not conn.entries:
+        raise ValueError(f'Group {group_cn!r} not found in LDAP directory')
+
+    group = conn.entries[0]
+    present = set(group.entry_attributes)
+
+    member_dns: list[str] = []
+    for attr in ('member', 'uniqueMember'):
+        if attr in present:
+            member_dns.extend(v for v in group[attr].values if v)
+
+    member_uids: list[str] = []
+    if 'memberUid' in present:
+        member_uids.extend(v for v in group['memberUid'].values if v)
+
+    emails: list[str] = []
+
+    for dn in member_dns:
+        ok = conn.search(
+            search_base=dn,
+            search_filter='(objectClass=*)',
+            search_scope=BASE,
+            attributes=[mail_attr],
+        )
+        if ok and conn.entries:
+            try:
+                mail = conn.entries[0][mail_attr].value
+                if mail:
+                    emails.append(str(mail).lower())
+            except Exception:
+                pass
+
+    for uid in member_uids:
+        ok = conn.search(
+            search_base=search_base,
+            search_filter=f'({username_attr}={escape_filter_chars(uid)})',
+            attributes=[mail_attr],
+        )
+        if ok and conn.entries:
+            try:
+                mail = conn.entries[0][mail_attr].value
+                if mail:
+                    emails.append(str(mail).lower())
+            except Exception:
+                pass
+
+    return emails
 
 
 # ---------------------------------------------------------------------------
@@ -503,3 +609,53 @@ async def download_bundle(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Bundle not found')
 
     return FileResponse(file_path, media_type='application/gzip', filename=filename)
+
+
+@router.post('/{report_id}/recipients/resolve', response_model=ResolveRecipientsResponse)
+async def resolve_recipients(
+    report_id: str,
+    form: ResolveRecipientsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_async_session),
+    user=Depends(get_admin_user),
+):
+    fetch = await db.execute(
+        select(ReportDefinition).where(ReportDefinition.id == report_id)
+    )
+    if fetch.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Report not found')
+
+    # Read LDAP settings from app state so runtime config changes are respected.
+    cfg = request.app.state.config
+    validate_cert = CERT_REQUIRED if cfg.LDAP_VALIDATE_CERT else CERT_NONE
+
+    try:
+        emails: list[str] = await run_in_threadpool(
+            _resolve_ldap_group,
+            form.group_cn,
+            cfg.LDAP_SERVER_HOST,
+            cfg.LDAP_SERVER_PORT,
+            cfg.LDAP_USE_TLS,
+            validate_cert,
+            cfg.LDAP_CA_CERT_FILE,
+            cfg.LDAP_CIPHERS if cfg.LDAP_CIPHERS else 'ALL',
+            cfg.LDAP_APP_DN,
+            cfg.LDAP_APP_PASSWORD,
+            cfg.LDAP_SEARCH_BASE,
+            cfg.LDAP_ATTRIBUTE_FOR_MAIL,
+            cfg.LDAP_ATTRIBUTE_FOR_USERNAME,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+
+    # Persist the resolved list on the report definition.
+    await db.execute(
+        update(ReportDefinition)
+        .where(ReportDefinition.id == report_id)
+        .values(recipients=emails)
+    )
+    await db.commit()
+
+    return ResolveRecipientsResponse(emails=emails)
