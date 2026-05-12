@@ -1,17 +1,24 @@
 import asyncio
 import csv
+import datetime
 import io
 import ipaddress
 import logging
+import os
 import re
+import tarfile
+import tempfile
 import time
 import urllib.parse
+from pathlib import Path
 from typing import Optional
 
 import boto3
 import httpx
 from botocore.config import Config as BotocoreConfig
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
+from PIL import Image, ImageDraw
 from pydantic import BaseModel, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,13 +32,24 @@ from open_webui.config import (
     S3_SECRET_ACCESS_KEY,
     S3_USE_ACCELERATE_ENDPOINT,
 )
+from open_webui.env import DATA_DIR
 from open_webui.internal.db import get_async_session
 from open_webui.models.reports import ReportDefinitionForm, ReportDefinitions
 from open_webui.utils.auth import get_admin_user
+from open_webui.utils.rate_limit import RateLimiter
+from open_webui.utils.redis import get_redis_client
 
 log = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_TEMPLATES_BASE = DATA_DIR / "reports" / "templates"
+_ALLOWED_TEMPLATE_EXTS = frozenset({".html", ".png", ".css"})
+_TEMPLATE_MAX_BYTES = 10 * 1024 * 1024
+_TEMPLATE_MAX_FILES = 20
+
+_template_upload_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=60)
+_bundle_limiter = RateLimiter(redis_client=get_redis_client(), limit=5, window=60)
 
 ####################
 # Security: allowed columns and WHERE clause validation
@@ -313,6 +331,105 @@ async def _fire_webhook(report_id: str, webhook_url: str, payload: dict) -> None
 
 
 ####################
+# Bundle helpers
+####################
+
+def _safe_extract_templates(raw: bytes, target_dir: Path) -> None:
+    buf = io.BytesIO(raw)
+    try:
+        tf = tarfile.open(fileobj=buf, mode="r:gz")
+    except tarfile.TarError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Not a valid .tar.gz archive.",
+        ) from exc
+
+    with tf:
+        members = tf.getmembers()
+        if len(members) > _TEMPLATE_MAX_FILES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Archive may contain at most {_TEMPLATE_MAX_FILES} files.",
+            )
+        resolved_target = target_dir.resolve()
+        for member in members:
+            if not member.isreg():
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Archive must contain only regular files (no symlinks or directories).",
+                )
+            safe_name = Path(member.name).name
+            if not safe_name or safe_name.startswith("."):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Unsafe filename in archive: {member.name!r}",
+                )
+            if Path(safe_name).suffix.lower() not in _ALLOWED_TEMPLATE_EXTS:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Only {sorted(_ALLOWED_TEMPLATE_EXTS)} files are allowed in templates.",
+                )
+            dest = (target_dir / safe_name).resolve()
+            if dest.parent != resolved_target:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Archive contains path traversal attempt.",
+                )
+            target_dir.mkdir(parents=True, exist_ok=True)
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                continue
+            with open(dest, "wb") as out:
+                out.write(fobj.read())
+
+
+def _render_chart(rows: list[dict]) -> bytes:
+    counts: dict[str, int] = {}
+    for row in rows:
+        ts = row.get("created_at")
+        if not isinstance(ts, int):
+            continue
+        if ts > 1_000_000_000_000:
+            ts = ts // 1_000_000_000
+        try:
+            day = datetime.date.fromtimestamp(ts).isoformat()
+            counts[day] = counts.get(day, 0) + 1
+        except (OSError, OverflowError, ValueError):
+            continue
+
+    if counts:
+        days = sorted(counts)
+        values = [counts[d] for d in days]
+    else:
+        days, values = ["(total)"], [len(rows)]
+
+    W, H, PAD = 800, 400, 60
+    img = Image.new("RGB", (W, H), "white")
+    draw = ImageDraw.Draw(img)
+
+    n = len(days)
+    slot_w = (W - 2 * PAD) // max(n, 1)
+    bar_w = max(1, slot_w - 4)
+    max_v = max(values) if any(v > 0 for v in values) else 1
+    chart_h = H - 2 * PAD
+
+    for i, (day, v) in enumerate(zip(days, values)):
+        x0 = PAD + i * slot_w
+        bar_h = max(1, int(v / max_v * chart_h)) if v > 0 else 0
+        if bar_h:
+            draw.rectangle([x0, H - PAD - bar_h, x0 + bar_w, H - PAD], fill="#4A90D9")
+        if n <= 20:
+            draw.text((x0, H - PAD + 4), day[-5:] if len(day) > 5 else day, fill="#333333")
+
+    draw.line([(PAD, PAD), (PAD, H - PAD), (W - PAD, H - PAD)], fill="black", width=2)
+    draw.text((PAD, PAD // 4), "Daily Row Count", fill="black")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+####################
 # Run endpoint
 ####################
 
@@ -401,3 +518,120 @@ async def run_report(
         )
 
     return ReportRunResponse(s3_uri=s3_uri, row_count=len(rows))
+
+
+####################
+# Bundle endpoints
+####################
+
+@router.post("/{id}/bundle/templates", status_code=status.HTTP_204_NO_CONTENT)
+async def upload_bundle_templates(
+    id: str,
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if _template_upload_limiter.is_limited(user.id):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many requests.")
+
+    definition = await ReportDefinitions.get_by_id(id, db=db)
+    if definition is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+
+    raw = await file.read()
+    if len(raw) > _TEMPLATE_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Archive must not exceed {_TEMPLATE_MAX_BYTES // (1024 * 1024)} MB.",
+        )
+
+    target_dir = _TEMPLATES_BASE / id
+    _safe_extract_templates(raw, target_dir)
+
+    log.info("report_templates upload user_id=%s report_id=%s", user.id, id)
+
+
+@router.post("/{id}/bundle")
+async def bundle_report(
+    id: str,
+    background_tasks: BackgroundTasks,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if _bundle_limiter.is_limited(user.id):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many requests.")
+
+    definition = await ReportDefinitions.get_by_id(id, db=db)
+    if definition is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found.")
+
+    _validate_where_clause(definition.where_clause or "")
+    safe_columns = _validate_columns(definition.columns)
+
+    col_list = ", ".join(safe_columns)
+    where_sql = (
+        f"WHERE {definition.where_clause.strip()}"
+        if definition.where_clause and definition.where_clause.strip()
+        else ""
+    )
+    sql = text(f"SELECT {col_list} FROM chat_message {where_sql}")  # noqa: S608
+
+    log.info(
+        "report_bundle user_id=%s report_id=%s name=%r columns=%r where_clause=[REDACTED]",
+        user.id,
+        id,
+        definition.name,
+        safe_columns,
+    )
+
+    try:
+        result = await db.execute(sql)
+    except Exception as exc:
+        log.warning("report_bundle query failed user_id=%s report_id=%s error=%s", user.id, id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Query execution failed.",
+        ) from exc
+
+    keys = list(result.keys())
+    rows = [dict(zip(keys, row)) for row in result.fetchall()]
+
+    csv_buf = io.StringIO()
+    writer = csv.DictWriter(csv_buf, fieldnames=keys, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    csv_bytes = csv_buf.getvalue().encode("utf-8")
+
+    chart_bytes = _render_chart(rows)
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False)
+    out_path = Path(tmp.name)
+    tmp.close()
+
+    try:
+        with tarfile.open(out_path, "w:gz") as tf:
+            for arcname, data in [("report.csv", csv_bytes), ("chart.png", chart_bytes)]:
+                ti = tarfile.TarInfo(name=arcname)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+
+            templates_dir = _TEMPLATES_BASE / id
+            if templates_dir.is_dir():
+                for f in sorted(templates_dir.iterdir()):
+                    if f.is_file() and f.suffix.lower() in _ALLOWED_TEMPLATE_EXTS:
+                        tf.add(str(f), arcname=f"templates/{f.name}")
+    except Exception as exc:
+        out_path.unlink(missing_ok=True)
+        log.warning("report_bundle packaging failed user_id=%s report_id=%s", user.id, id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Bundle packaging failed.",
+        ) from exc
+
+    safe_name = _sanitize_s3_name(definition.name)
+    filename = f"report_{safe_name}_{int(time.time())}.tar.gz"
+    background_tasks.add_task(os.unlink, str(out_path))
+
+    log.info("report_bundle complete user_id=%s report_id=%s row_count=%d", user.id, id, len(rows))
+
+    return FileResponse(str(out_path), media_type="application/gzip", filename=filename)
