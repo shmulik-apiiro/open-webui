@@ -1,9 +1,12 @@
+import asyncio
 import csv
 import io
 import logging
 import re
 import time
 from typing import Any
+
+import httpx
 
 import boto3
 from botocore.config import Config
@@ -32,6 +35,9 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 _PREVIEW_LIMIT = 200
+
+# Strong references to in-flight fire-and-forget tasks so they aren't GC'd early.
+_background_tasks: set = set()
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +86,31 @@ def _upload_report_csv(report_name: str, csv_bytes: bytes) -> str:
     except ClientError as exc:
         raise RuntimeError(f'S3 upload failed: {exc}')
     return f's3://{S3_BUCKET_NAME}/{key}'
+
+
+# ---------------------------------------------------------------------------
+# Webhook helper
+# ---------------------------------------------------------------------------
+
+
+async def _fire_webhook(
+    webhook_url: str,
+    report_id: str,
+    name: str,
+    s3_uri: str,
+    row_count: int,
+) -> None:
+    payload = {
+        'report_id': report_id,
+        'name': name,
+        's3_uri': s3_uri,
+        'row_count': row_count,
+    }
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            await client.post(webhook_url, json=payload)
+    except Exception as exc:
+        log.warning('Webhook POST to %s failed: %s', webhook_url, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -174,5 +205,13 @@ async def run_report(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         )
+
+    webhook_url = (definition.webhook_url or '').strip()
+    if webhook_url:
+        task = asyncio.create_task(
+            _fire_webhook(webhook_url, report_id, definition.name, s3_uri, len(rows))
+        )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
 
     return RunReportResponse(s3_uri=s3_uri)
