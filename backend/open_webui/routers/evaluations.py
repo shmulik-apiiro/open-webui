@@ -33,9 +33,11 @@ from open_webui.models.feedbacks import (
     Feedbacks,
 )
 
+from itsdangerous import BadData, SignatureExpired, URLSafeTimedSerializer
+
 from open_webui.config import STORAGE_PROVIDER as _STORAGE_PROVIDER
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL, DATA_DIR
+from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL, DATA_DIR, WEBUI_SECRET_KEY
 from open_webui.storage.provider import S3StorageProvider, Storage
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.rate_limit import RateLimiter
@@ -61,6 +63,12 @@ benchmark_ingest_rate_limiter = RateLimiter(
 oauth_import_rate_limiter = RateLimiter(
     redis_client=get_redis_client(), limit=3, window=3600
 )
+export_token_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(), limit=10, window=300
+)
+
+_EXPORT_TOKEN_SALT = 'benchmark-export-download'
+_EXPORT_TOKEN_MAX_AGE = 300  # seconds
 
 _MAX_NOTIFY_URL_LENGTH = 2048
 _PRIVATE_NETWORKS = [
@@ -104,6 +112,126 @@ def _validate_notification_url(url: str) -> None:
         ip = ipaddress.ip_address(ai[4][0])
         if ip.is_loopback or ip.is_link_local or ip.is_private or any(ip in net for net in _PRIVATE_NETWORKS):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='URL must not target a private network address')
+
+
+async def _ingest_archive_bytes(
+    data: bytes,
+    user_id: str,
+    db: AsyncSession,
+) -> tuple[str, int, int, int]:
+    """Extract a .tar.gz payload and bulk-insert its JSONL records.
+
+    Returns (job_id, files_processed, records_inserted, records_skipped).
+    Raises HTTPException on validation or extraction failure.
+    """
+    import magic  # python-magic — deferred to avoid hard startup failure if libmagic missing
+
+    if len(data) > _MAX_UPLOAD_BYTES:
+        log.warning('_ingest_archive_bytes: oversized upload rejected for user %s', user_id)
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail='Upload exceeds 50 MB limit')
+
+    try:
+        detected_mime = magic.from_buffer(data, mime=True)
+    except Exception:
+        log.exception('_ingest_archive_bytes: MIME detection failed for user %s', user_id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Could not determine file type')
+
+    if detected_mime not in _ALLOWED_MIME:
+        log.warning('_ingest_archive_bytes: rejected non-gzip upload (mime=%s) from user %s', detected_mime, user_id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='File must be a gzip-compressed tar archive')
+
+    try:
+        tf = tarfile.open(fileobj=io.BytesIO(data), mode='r:gz')
+    except tarfile.TarError:
+        log.warning('_ingest_archive_bytes: corrupt or invalid tar.gz from user %s', user_id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid or corrupt tar.gz archive')
+
+    with tf:
+        members = tf.getmembers()
+
+        if len(members) > _MAX_ARCHIVE_MEMBERS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f'Archive exceeds maximum of {_MAX_ARCHIVE_MEMBERS} entries',
+            )
+
+        safe_members = []
+        total_uncompressed = 0
+        for m in members:
+            if m.isdir():
+                continue
+            if not m.isfile():
+                log.warning('_ingest_archive_bytes: non-regular entry in archive from user %s', user_id)
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail='Archive must contain only regular files and directories',
+                )
+            if '\x00' in m.name:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains invalid filenames')
+            p = Path(m.name)
+            if p.is_absolute() or any(part == '..' for part in p.parts):
+                log.warning('_ingest_archive_bytes: path traversal attempt from user %s', user_id)
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains unsafe file paths')
+            if p.suffix.lower() != '.jsonl':
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive may only contain .jsonl files')
+            total_uncompressed += m.size
+            if total_uncompressed > _MAX_UNCOMPRESSED_BYTES:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive exceeds 100 MB uncompressed size limit')
+            safe_members.append(m)
+
+        if not safe_members:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains no .jsonl files')
+
+        job_id = str(uuid.uuid4())
+        job_dir = _BENCHMARK_IMPORT_DIR / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        job_dir_resolved = job_dir.resolve()
+
+        for m in safe_members:
+            target = (job_dir / m.name).resolve()
+            try:
+                target.relative_to(job_dir_resolved)
+            except ValueError:
+                log.warning('_ingest_archive_bytes: path escape detected for user %s', user_id)
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains unsafe file paths')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src_file = tf.extractfile(m)
+            if src_file:
+                with src_file, open(target, 'wb') as dst:
+                    dst.write(src_file.read())
+
+    all_records: list[FeedbackForm] = []
+    records_skipped = 0
+    files_processed = 0
+
+    for m in safe_members:
+        target = (job_dir / m.name).resolve()
+        files_processed += 1
+        try:
+            with open(target, encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = FeedbackForm.model_validate(json.loads(line))
+                        all_records.append(record)
+                    except Exception:
+                        records_skipped += 1
+        except OSError:
+            log.exception('_ingest_archive_bytes: could not read file in job %s', job_id)
+            records_skipped += 1
+
+    records_inserted = await Feedbacks.bulk_insert_feedbacks(
+        user_id=user_id, records=all_records, db=db
+    )
+
+    log.info(
+        '_ingest_archive_bytes: job %s — %d files, %d inserted, %d skipped',
+        job_id, files_processed, records_inserted, records_skipped,
+    )
+
+    return job_id, files_processed, records_inserted, records_skipped
 
 
 def _send_slack_notification_sync(files_processed: int, records_inserted: int, records_skipped: int) -> None:
@@ -321,8 +449,6 @@ async def benchmark_ingest(
     user=Depends(get_admin_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    import magic  # python-magic — imported here to avoid hard startup failure if libmagic missing
-
     if benchmark_ingest_rate_limiter.is_limited(user.id):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -330,111 +456,8 @@ async def benchmark_ingest(
         )
 
     data = await file.read()
-
-    if len(data) > _MAX_UPLOAD_BYTES:
-        log.warning('benchmark_ingest: oversized upload rejected for admin %s', user.id)
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail='Upload exceeds 50 MB limit')
-
-    try:
-        detected_mime = magic.from_buffer(data, mime=True)
-    except Exception:
-        log.exception('benchmark_ingest: MIME detection failed for admin %s', user.id)
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Could not determine file type')
-
-    if detected_mime not in _ALLOWED_MIME:
-        log.warning('benchmark_ingest: rejected non-gzip upload (mime=%s) from admin %s', detected_mime, user.id)
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='File must be a gzip-compressed tar archive')
-
-    try:
-        tf = tarfile.open(fileobj=io.BytesIO(data), mode='r:gz')
-    except tarfile.TarError:
-        log.warning('benchmark_ingest: corrupt or invalid tar.gz from admin %s', user.id)
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid or corrupt tar.gz archive')
-
-    with tf:
-        members = tf.getmembers()
-
-        if len(members) > _MAX_ARCHIVE_MEMBERS:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f'Archive exceeds maximum of {_MAX_ARCHIVE_MEMBERS} entries',
-            )
-
-        safe_members = []
-        total_uncompressed = 0
-        for m in members:
-            if m.isdir():
-                continue
-            if not m.isfile():
-                log.warning('benchmark_ingest: non-regular entry in archive from admin %s', user.id)
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail='Archive must contain only regular files and directories',
-                )
-            if '\x00' in m.name:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains invalid filenames')
-            p = Path(m.name)
-            if p.is_absolute() or any(part == '..' for part in p.parts):
-                log.warning('benchmark_ingest: path traversal attempt from admin %s', user.id)
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains unsafe file paths')
-            if p.suffix.lower() != '.jsonl':
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive may only contain .jsonl files')
-            total_uncompressed += m.size
-            if total_uncompressed > _MAX_UNCOMPRESSED_BYTES:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive exceeds 100 MB uncompressed size limit')
-            safe_members.append(m)
-
-        if not safe_members:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains no .jsonl files')
-
-        job_id = str(uuid.uuid4())
-        job_dir = _BENCHMARK_IMPORT_DIR / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-        job_dir_resolved = job_dir.resolve()
-
-        for m in safe_members:
-            target = (job_dir / m.name).resolve()
-            try:
-                target.relative_to(job_dir_resolved)
-            except ValueError:
-                log.warning('benchmark_ingest: path escape detected for admin %s', user.id)
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains unsafe file paths')
-            target.parent.mkdir(parents=True, exist_ok=True)
-            src_file = tf.extractfile(m)
-            if src_file:
-                with src_file, open(target, 'wb') as dst:
-                    dst.write(src_file.read())
-
-    # Parse JSONL files and bulk-insert valid records
-    all_records: list[FeedbackForm] = []
-    records_skipped = 0
-    files_processed = 0
-
-    for m in safe_members:
-        target = (job_dir / m.name).resolve()
-        files_processed += 1
-        try:
-            with open(target, encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = FeedbackForm.model_validate(json.loads(line))
-                        all_records.append(record)
-                    except Exception:
-                        records_skipped += 1
-        except OSError:
-            log.exception('benchmark_ingest: could not read file in job %s', job_id)
-            records_skipped += 1
-
-    records_inserted = await Feedbacks.bulk_insert_feedbacks(
-        user_id=user.id, records=all_records, db=db
-    )
-
-    log.info(
-        'benchmark_ingest: job %s — %d files, %d inserted, %d skipped',
-        job_id, files_processed, records_inserted, records_skipped,
+    job_id, files_processed, records_inserted, records_skipped = await _ingest_archive_bytes(
+        data=data, user_id=user.id, db=db
     )
 
     if BENCHMARK_SLACK_WEBHOOK_URL:
@@ -475,6 +498,63 @@ async def benchmark_notify_test(
     except _requests.exceptions.RequestException:
         log.warning('benchmark_notify_test: probe failed for admin %s', user.id)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='Target URL is not reachable')
+
+
+_MAX_CLIENT_ID_LENGTH = 256
+_MAX_CLIENT_SECRET_LENGTH = 512
+
+
+class OAuthImportRequest(BaseModel):
+    provider_url: str
+    client_id: str
+    client_secret: str
+
+
+@router.post('/benchmark/import-oauth', response_model=BenchmarkIngestResponse)
+async def benchmark_import_oauth(
+    body: OAuthImportRequest,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if oauth_import_rate_limiter.is_limited(user.id):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
+        )
+
+    if not body.client_id or len(body.client_id) > _MAX_CLIENT_ID_LENGTH:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid client_id')
+    if not body.client_secret or len(body.client_secret) > _MAX_CLIENT_SECRET_LENGTH:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid client_secret')
+
+    _validate_notification_url(body.provider_url)
+
+    try:
+        from authlib.integrations.httpx_client import AsyncOAuth2Client
+
+        async with AsyncOAuth2Client(
+            client_id=body.client_id, client_secret=body.client_secret
+        ) as oauth_client:
+            await oauth_client.fetch_token(body.provider_url, grant_type='client_credentials')
+            response = await oauth_client.get(body.provider_url)
+            response.raise_for_status()
+            archive_data = response.content
+    except HTTPException:
+        raise
+    except Exception:
+        log.exception('benchmark_import_oauth: dataset fetch failed for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='Failed to fetch dataset from provider')
+
+    job_id, files_processed, records_inserted, records_skipped = await _ingest_archive_bytes(
+        data=archive_data, user_id=user.id, db=db
+    )
+
+    return BenchmarkIngestResponse(
+        job_id=job_id,
+        files_processed=files_processed,
+        records_inserted=records_inserted,
+        records_skipped=records_skipped,
+    )
 
 
 _EXPORT_SCHEMA = pa.schema([
@@ -607,6 +687,91 @@ async def benchmark_export_download(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
 
     log.info('benchmark_export_download: admin %s downloading export %s', user.id, export.id)
+
+    filename = Path(export_key).name
+    background_tasks.add_task(_remove_if_exists, local_path)
+
+    return FileResponse(
+        path=local_path,
+        filename=filename,
+        media_type='application/octet-stream',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
+
+
+class ExportTokenResponse(BaseModel):
+    token: str
+
+
+@router.get('/benchmark/export/token', response_model=ExportTokenResponse)
+async def benchmark_export_token(
+    export_key: str,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if export_token_rate_limiter.is_limited(user.id):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
+        )
+
+    if not export_key or '\x00' in export_key or export_key.startswith('/'):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid export key')
+    if '..' in Path(export_key).parts:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid export key')
+
+    export = await BenchmarkExports.get_export_by_s3_key(
+        s3_key=export_key, admin_user_id=user.id, db=db
+    )
+    if not export:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+
+    serializer = URLSafeTimedSerializer(WEBUI_SECRET_KEY, salt=_EXPORT_TOKEN_SALT)
+    token = serializer.dumps({'key': export_key, 'uid': user.id})
+
+    log.info('benchmark_export_token: admin %s issued token for export %s', user.id, export.id)
+    return ExportTokenResponse(token=token)
+
+
+@router.get('/benchmark/export/download-by-token')
+async def benchmark_export_download_by_token(
+    token: str,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_async_session),
+):
+    serializer = URLSafeTimedSerializer(WEBUI_SECRET_KEY, salt=_EXPORT_TOKEN_SALT)
+    try:
+        claims = serializer.loads(token, max_age=_EXPORT_TOKEN_MAX_AGE)
+    except SignatureExpired:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Download token has expired')
+    except BadData:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid download token')
+
+    export_key = claims.get('key', '')
+    uid = claims.get('uid', '')
+
+    if not export_key or '\x00' in export_key or export_key.startswith('/'):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid export key in token')
+    if '..' in Path(export_key).parts:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid export key in token')
+
+    export = await BenchmarkExports.get_export_by_s3_key(
+        s3_key=export_key, admin_user_id=uid, db=db
+    )
+    if not export:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+
+    if _STORAGE_PROVIDER != 's3' or not isinstance(Storage, S3StorageProvider):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='S3 storage is not configured')
+
+    try:
+        s3_url = f's3://{Storage.bucket_name}/{export_key}'
+        local_path = await run_in_threadpool(Storage.get_file, s3_url)
+    except Exception:
+        log.exception('benchmark_export_download_by_token: S3 fetch failed for export %s', export.id)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+
+    log.info('benchmark_export_download_by_token: token-auth download of export %s by uid %s', export.id, uid)
 
     filename = Path(export_key).name
     background_tasks.add_task(_remove_if_exists, local_path)
