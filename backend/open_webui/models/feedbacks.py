@@ -520,6 +520,39 @@ class FeedbackTable:
             await db.commit()
             return FeedbackModel.model_validate(feedback)
 
+    async def bulk_insert_feedbacks(
+        self,
+        user_id: str,
+        records: list[FeedbackForm],
+        db: Optional[AsyncSession] = None,
+    ) -> int:
+        if not records:
+            return 0
+        async with get_async_db_context(db) as db:
+            now = int(time.time())
+            rows = [
+                Feedback(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    version=0,
+                    type=r.type,
+                    data=r.data.model_dump() if r.data else None,
+                    meta=r.meta,
+                    snapshot=r.snapshot.model_dump() if r.snapshot else None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                for r in records
+            ]
+            try:
+                db.add_all(rows)
+                await db.commit()
+                return len(rows)
+            except Exception:
+                log.exception('bulk_insert_feedbacks: database error')
+                await db.rollback()
+                return 0
+
     async def query_feedbacks(
         self,
         where: str,

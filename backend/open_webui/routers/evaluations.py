@@ -1,6 +1,11 @@
+import io
+import json
+import tarfile
+import uuid
+from pathlib import Path
 from typing import Optional
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -19,7 +24,10 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import DATA_DIR
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.rate_limit import RateLimiter
+from open_webui.utils.redis import get_redis_client
 from open_webui.internal.db import get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +35,16 @@ log = logging.getLogger(__name__)
 
 
 router = APIRouter()
+
+_BENCHMARK_IMPORT_DIR = DATA_DIR / 'benchmark_imports'
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024       # 50 MB compressed
+_MAX_ARCHIVE_MEMBERS = 100
+_MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB uncompressed
+_ALLOWED_MIME = frozenset({'application/gzip', 'application/x-gzip'})
+
+benchmark_ingest_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(), limit=5, window=3600
+)
 
 
 # Leaderboard Elo Rating Computation
@@ -219,6 +237,143 @@ async def benchmark_query(
     except Exception:
         log.exception('benchmark_query: unexpected error for admin %s', user.id)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+
+
+class BenchmarkIngestResponse(BaseModel):
+    job_id: str
+    files_processed: int
+    records_inserted: int
+    records_skipped: int
+
+
+@router.post('/benchmark/ingest', response_model=BenchmarkIngestResponse)
+async def benchmark_ingest(
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    import magic  # python-magic — imported here to avoid hard startup failure if libmagic missing
+
+    if benchmark_ingest_rate_limiter.is_limited(user.id):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
+        )
+
+    data = await file.read()
+
+    if len(data) > _MAX_UPLOAD_BYTES:
+        log.warning('benchmark_ingest: oversized upload rejected for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail='Upload exceeds 50 MB limit')
+
+    try:
+        detected_mime = magic.from_buffer(data, mime=True)
+    except Exception:
+        log.exception('benchmark_ingest: MIME detection failed for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Could not determine file type')
+
+    if detected_mime not in _ALLOWED_MIME:
+        log.warning('benchmark_ingest: rejected non-gzip upload (mime=%s) from admin %s', detected_mime, user.id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='File must be a gzip-compressed tar archive')
+
+    try:
+        tf = tarfile.open(fileobj=io.BytesIO(data), mode='r:gz')
+    except tarfile.TarError:
+        log.warning('benchmark_ingest: corrupt or invalid tar.gz from admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid or corrupt tar.gz archive')
+
+    with tf:
+        members = tf.getmembers()
+
+        if len(members) > _MAX_ARCHIVE_MEMBERS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f'Archive exceeds maximum of {_MAX_ARCHIVE_MEMBERS} entries',
+            )
+
+        safe_members = []
+        total_uncompressed = 0
+        for m in members:
+            if m.isdir():
+                continue
+            if not m.isfile():
+                log.warning('benchmark_ingest: non-regular entry in archive from admin %s', user.id)
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail='Archive must contain only regular files and directories',
+                )
+            if '\x00' in m.name:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains invalid filenames')
+            p = Path(m.name)
+            if p.is_absolute() or any(part == '..' for part in p.parts):
+                log.warning('benchmark_ingest: path traversal attempt from admin %s', user.id)
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains unsafe file paths')
+            if p.suffix.lower() != '.jsonl':
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive may only contain .jsonl files')
+            total_uncompressed += m.size
+            if total_uncompressed > _MAX_UNCOMPRESSED_BYTES:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive exceeds 100 MB uncompressed size limit')
+            safe_members.append(m)
+
+        if not safe_members:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains no .jsonl files')
+
+        job_id = str(uuid.uuid4())
+        job_dir = _BENCHMARK_IMPORT_DIR / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        job_dir_resolved = job_dir.resolve()
+
+        for m in safe_members:
+            target = (job_dir / m.name).resolve()
+            try:
+                target.relative_to(job_dir_resolved)
+            except ValueError:
+                log.warning('benchmark_ingest: path escape detected for admin %s', user.id)
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Archive contains unsafe file paths')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src_file = tf.extractfile(m)
+            if src_file:
+                with src_file, open(target, 'wb') as dst:
+                    dst.write(src_file.read())
+
+    # Parse JSONL files and bulk-insert valid records
+    all_records: list[FeedbackForm] = []
+    records_skipped = 0
+    files_processed = 0
+
+    for m in safe_members:
+        target = (job_dir / m.name).resolve()
+        files_processed += 1
+        try:
+            with open(target, encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = FeedbackForm.model_validate(json.loads(line))
+                        all_records.append(record)
+                    except Exception:
+                        records_skipped += 1
+        except OSError:
+            log.exception('benchmark_ingest: could not read file in job %s', job_id)
+            records_skipped += 1
+
+    records_inserted = await Feedbacks.bulk_insert_feedbacks(
+        user_id=user.id, records=all_records, db=db
+    )
+
+    log.info(
+        'benchmark_ingest: job %s — %d files, %d inserted, %d skipped',
+        job_id, files_processed, records_inserted, records_skipped,
+    )
+
+    return BenchmarkIngestResponse(
+        job_id=job_id,
+        files_processed=files_processed,
+        records_inserted=records_inserted,
+        records_skipped=records_skipped,
+    )
 
 
 @router.get('/leaderboard', response_model=LeaderboardResponse)
