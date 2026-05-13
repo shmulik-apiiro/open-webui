@@ -628,6 +628,19 @@ class BenchmarkExportModel(BaseModel):
 
 
 class BenchmarkExportTable:
+    async def get_export_by_s3_key(
+        self,
+        s3_key: str,
+        admin_user_id: str,
+        db: Optional[AsyncSession] = None,
+    ) -> Optional[BenchmarkExportModel]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(BenchmarkExport).filter_by(s3_key=s3_key, admin_user_id=admin_user_id)
+            )
+            row = result.scalars().first()
+            return BenchmarkExportModel.model_validate(row) if row else None
+
     async def insert_export(
         self,
         admin_user_id: str,

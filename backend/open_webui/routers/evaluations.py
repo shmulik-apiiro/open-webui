@@ -13,8 +13,9 @@ import logging
 import pyarrow as pa
 import pyarrow.parquet as pq
 import requests as _requests
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from open_webui.models.users import Users, UserModel
@@ -70,6 +71,14 @@ _PRIVATE_NETWORKS = [
     ipaddress.ip_network('fc00::/7'),
     ipaddress.ip_network('fe80::/10'),
 ]
+
+
+def _remove_if_exists(path: str) -> None:
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        log.warning('benchmark_export_download: could not remove temp file')
 
 
 def _validate_notification_url(url: str) -> None:
@@ -563,6 +572,48 @@ async def benchmark_export(
         log.warning('benchmark_export: failed to persist export record for admin %s', user.id)
 
     return ExportResponse(s3_key=s3_key, record_count=len(feedbacks))
+
+
+@router.get('/benchmark/export/download')
+async def benchmark_export_download(
+    export_key: str,
+    background_tasks: BackgroundTasks,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if not export_key or '\x00' in export_key or export_key.startswith('/'):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid export key')
+    key_parts = Path(export_key).parts
+    if '..' in key_parts:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid export key')
+
+    export = await BenchmarkExports.get_export_by_s3_key(
+        s3_key=export_key, admin_user_id=user.id, db=db
+    )
+    if not export:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+
+    if _STORAGE_PROVIDER != 's3' or not isinstance(Storage, S3StorageProvider):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='S3 storage is not configured')
+
+    try:
+        s3_url = f's3://{Storage.bucket_name}/{export_key}'
+        local_path = await run_in_threadpool(Storage.get_file, s3_url)
+    except Exception:
+        log.exception('benchmark_export_download: S3 fetch failed for export %s', export.id)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+
+    log.info('benchmark_export_download: admin %s downloading export %s', user.id, export.id)
+
+    filename = Path(export_key).name
+    background_tasks.add_task(_remove_if_exists, local_path)
+
+    return FileResponse(
+        path=local_path,
+        filename=filename,
+        media_type='application/octet-stream',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get('/leaderboard', response_model=LeaderboardResponse)
