@@ -25,6 +25,7 @@ starsessions[redis]==2.2.1
 python-mimeparse==2.0.0
 python-magic==0.4.27
 slack-sdk==3.35.0
+sendgrid==6.11.0
 
 sqlalchemy[asyncio]==2.0.48
 aiosqlite==0.21.0

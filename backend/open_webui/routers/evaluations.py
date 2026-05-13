@@ -1,4 +1,5 @@
 from typing import Optional
+import asyncio
 import io
 import json
 import logging
@@ -31,7 +32,7 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL, WEBUI_SECRET_KEY
+from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL, WEBUI_SECRET_KEY, SENDGRID_API_KEY
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.internal.db import get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -570,6 +571,150 @@ async def benchmark_score(
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     return BenchmarkScoreResponse(result=result)
+
+
+def _build_digest_html(
+    exports: list,
+    feedbacks: list,
+    week_start: str,
+    week_end: str,
+) -> str:
+    from collections import Counter
+
+    export_rows = ''.join(
+        f'<tr><td>{e.label}</td><td style="font-family:monospace">{e.s3_key}</td>'
+        f'<td>{time.strftime("%Y-%m-%d %H:%M", time.gmtime(e.created_at))} UTC</td></tr>'
+        for e in exports
+    ) or '<tr><td colspan="3" style="color:#888">No exports this week</td></tr>'
+
+    ratings = [f.data['rating'] for f in feedbacks if f.data and 'rating' in f.data]
+    avg_rating = (sum(float(r) for r in ratings) / len(ratings)) if ratings else None
+    model_counts = Counter(
+        f.data['model_id'] for f in feedbacks if f.data and 'model_id' in f.data
+    )
+    model_rows = ''.join(
+        f'<tr><td>{mid}</td><td>{cnt}</td></tr>'
+        for mid, cnt in model_counts.most_common(10)
+    ) or '<tr><td colspan="2" style="color:#888">No data</td></tr>'
+
+    avg_str = f'{avg_rating:.3f}' if avg_rating is not None else 'n/a'
+
+    return f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><style>
+  body{{font-family:sans-serif;color:#222;max-width:700px;margin:0 auto;padding:24px}}
+  h1{{font-size:1.4em;border-bottom:2px solid #ddd;padding-bottom:8px}}
+  h2{{font-size:1.1em;margin-top:28px;color:#444}}
+  table{{border-collapse:collapse;width:100%;margin-top:8px}}
+  th{{background:#f4f4f4;text-align:left;padding:6px 10px;border:1px solid #ddd;font-size:.85em}}
+  td{{padding:5px 10px;border:1px solid #eee;font-size:.85em;vertical-align:top}}
+  .stat{{display:inline-block;padding:10px 20px;margin:4px;background:#f9f9f9;border:1px solid #ddd;border-radius:4px}}
+</style></head>
+<body>
+<h1>Benchmark Weekly Digest</h1>
+<p style="color:#666">{week_start} &ndash; {week_end} (UTC)</p>
+
+<h2>Exports ({len(exports)})</h2>
+<table>
+  <tr><th>Label</th><th>S3 Key</th><th>Created</th></tr>
+  {export_rows}
+</table>
+
+<h2>Evaluation Feedback ({len(feedbacks)} records)</h2>
+<div>
+  <span class="stat">Total&nbsp;records<br><strong>{len(feedbacks)}</strong></span>
+  <span class="stat">Avg&nbsp;rating<br><strong>{avg_str}</strong></span>
+</div>
+<h2>Top Models</h2>
+<table>
+  <tr><th>Model ID</th><th>Records</th></tr>
+  {model_rows}
+</table>
+</body></html>"""
+
+
+def _send_digest_email(
+    api_key: str,
+    to_email: str,
+    html_content: str,
+    reply_to: Optional[str],
+) -> None:
+    import sendgrid
+    from sendgrid.helpers.mail import Mail, ReplyTo
+
+    message = Mail(
+        from_email='benchmark-digest@open-webui.local',
+        to_emails=to_email,
+        subject='Benchmark Weekly Digest',
+        html_content=html_content,
+    )
+    if reply_to:
+        message.reply_to = ReplyTo(reply_to)
+
+    sg = sendgrid.SendGridAPIClient(api_key=api_key)
+    sg.send(message)
+
+
+class EmailDigestForm(BaseModel):
+    to_email: str
+    reply_to_url: Optional[str] = None
+
+
+@router.post('/benchmark/email-digest', status_code=status.HTTP_204_NO_CONTENT)
+async def benchmark_email_digest(
+    form_data: EmailDigestForm,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Send a weekly benchmark digest email via SendGrid (admin only)."""
+    if not SENDGRID_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='SENDGRID_API_KEY is not configured',
+        )
+
+    # Resolve reply-to address from URL if supplied.
+    # Security note: this is a server-side request to a caller-controlled URL.
+    # The scheme guard and email-format check below prevent the most severe
+    # exfiltration paths, but cannot prevent probing of internal HTTP services.
+    reply_to: Optional[str] = None
+    if form_data.reply_to_url:
+        parsed = urlparse(form_data.reply_to_url)
+        if parsed.scheme not in ('http', 'https'):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail='reply_to_url must use http or https',
+            )
+        import requests as _requests
+        try:
+            resp = _requests.get(form_data.reply_to_url, timeout=5)
+            candidate = resp.text.strip()
+        except _requests.RequestException as e:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
+
+        if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', candidate):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail='reply_to_url response body is not a valid email address',
+            )
+        reply_to = candidate
+
+    week_ago = int(time.time()) - 7 * 86400
+    week_start = time.strftime('%Y-%m-%d', time.gmtime(week_ago))
+    week_end = time.strftime('%Y-%m-%d', time.gmtime())
+
+    exports, feedbacks = await asyncio.gather(
+        BenchmarkExports.get_recent_exports(since=week_ago, db=db),
+        Feedbacks.get_feedbacks_since(since=week_ago, db=db),
+    )
+
+    html = _build_digest_html(exports, feedbacks, week_start, week_end)
+
+    try:
+        await run_in_threadpool(_send_digest_email, SENDGRID_API_KEY, form_data.to_email, html, reply_to)
+    except Exception as e:
+        log.error(f'benchmark/email-digest SendGrid delivery failed: {e}')
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
 
 
 class NotifyTestForm(BaseModel):

@@ -408,6 +408,13 @@ class FeedbackTable:
             rows = result.mappings().all()
             return [FeedbackModel.model_validate(dict(row)) for row in rows]
 
+    async def get_feedbacks_since(self, since: int, db: Optional[AsyncSession] = None) -> list[FeedbackModel]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(Feedback).filter(Feedback.created_at >= since).order_by(Feedback.created_at.desc())
+            )
+            return [FeedbackModel.model_validate(f) for f in result.scalars().all()]
+
     async def get_feedbacks_by_type(self, type: str, db: Optional[AsyncSession] = None) -> list[FeedbackModel]:
         async with get_async_db_context(db) as db:
             result = await db.execute(select(Feedback).filter_by(type=type).order_by(Feedback.updated_at.desc()))
@@ -525,6 +532,17 @@ class BenchmarkExportModel(BaseModel):
 
 
 class BenchmarkExportTable:
+    async def get_recent_exports(
+        self, since: int, db: Optional[AsyncSession] = None
+    ) -> list[BenchmarkExportModel]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(BenchmarkExport)
+                .filter(BenchmarkExport.created_at >= since)
+                .order_by(BenchmarkExport.created_at.desc())
+            )
+            return [BenchmarkExportModel.model_validate(r) for r in result.scalars().all()]
+
     async def insert_export(
         self,
         user_id: str,
