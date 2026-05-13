@@ -16,7 +16,7 @@ import requests as _requests
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from open_webui.models.users import Users, UserModel
 from open_webui.models.feedbacks import (
@@ -40,6 +40,11 @@ from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL, DATA_DIR, WEBUI_SECRET_KEY
 from open_webui.storage.provider import S3StorageProvider, Storage
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.benchmark_scorer import (
+    MAX_DATASET_SIZE,
+    MAX_FORMULA_LENGTH,
+    evaluate_formula,
+)
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.redis import get_redis_client
 from open_webui.internal.db import get_async_session
@@ -65,6 +70,9 @@ oauth_import_rate_limiter = RateLimiter(
 )
 export_token_rate_limiter = RateLimiter(
     redis_client=get_redis_client(), limit=10, window=300
+)
+benchmark_score_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(), limit=20, window=60
 )
 
 _EXPORT_TOKEN_SALT = 'benchmark-export-download'
@@ -782,6 +790,66 @@ async def benchmark_export_download_by_token(
         media_type='application/octet-stream',
         headers={'Content-Disposition': f'attachment; filename="{filename}"'},
     )
+
+
+class DatasetRecord(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    id: str
+    type: Optional[str] = None
+    model_id: Optional[str] = None
+    rating: Optional[str] = None
+    sibling_model_ids: Optional[str] = None
+    arena: Optional[bool] = None
+    tags: Optional[str] = None
+    created_at: Optional[int] = None
+    updated_at: Optional[int] = None
+
+
+class ScoreRequest(BaseModel):
+    formula: str
+    dataset: list[DatasetRecord]
+
+
+class ScoreResponse(BaseModel):
+    result: float
+
+
+@router.post('/benchmark/score', response_model=ScoreResponse)
+async def benchmark_score(
+    body: ScoreRequest,
+    user=Depends(get_admin_user),
+):
+    if benchmark_score_rate_limiter.is_limited(user.id):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
+        )
+
+    if not body.formula or len(body.formula) > MAX_FORMULA_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'formula must be between 1 and {MAX_FORMULA_LENGTH} characters',
+        )
+    if len(body.dataset) > MAX_DATASET_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'dataset must not exceed {MAX_DATASET_SIZE} records',
+        )
+
+    records = [r.model_dump() for r in body.dataset]
+
+    try:
+        result = evaluate_formula(body.formula, records)
+    except ValueError as exc:
+        log.warning('benchmark_score: formula rejected for admin %s — %s', user.id, exc)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    log.info(
+        'benchmark_score: admin %s evaluated formula on %d records, result=%.6g',
+        user.id, len(records), result,
+    )
+    return ScoreResponse(result=result)
 
 
 @router.get('/leaderboard', response_model=LeaderboardResponse)
