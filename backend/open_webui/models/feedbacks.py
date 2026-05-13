@@ -375,6 +375,30 @@ class FeedbackTable:
 
         return result
 
+    async def bulk_insert_feedbacks(
+        self, records: list[dict], db: Optional[AsyncSession] = None
+    ) -> int:
+        """Insert multiple feedback records from JSONL dicts. Returns count inserted."""
+        async with get_async_db_context(db) as db:
+            now = int(time.time())
+            objects = [
+                Feedback(
+                    id=rec.get('id') or str(uuid.uuid4()),
+                    user_id=rec.get('user_id', ''),
+                    version=rec.get('version', 0),
+                    type=rec.get('type', 'rating'),
+                    data=rec.get('data'),
+                    meta=rec.get('meta'),
+                    snapshot=rec.get('snapshot'),
+                    created_at=rec.get('created_at', now),
+                    updated_at=rec.get('updated_at', now),
+                )
+                for rec in records
+            ]
+            db.add_all(objects)
+            await db.commit()
+            return len(objects)
+
     async def query_feedbacks_by_where(
         self, where: str, db: Optional[AsyncSession] = None
     ) -> list[FeedbackModel]:

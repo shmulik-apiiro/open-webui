@@ -1,6 +1,11 @@
 from typing import Optional
+import io
+import json
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+import tarfile
+import uuid
+from pathlib import Path
+from fastapi import APIRouter, Depends, File, HTTPException, status, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -19,6 +24,7 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import DATA_DIR
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.internal.db import get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -289,6 +295,76 @@ async def update_config(
         'ENABLE_EVALUATION_ARENA_MODELS': config.ENABLE_EVALUATION_ARENA_MODELS,
         'EVALUATION_ARENA_MODELS': config.EVALUATION_ARENA_MODELS,
     }
+
+
+_ALLOWED_INGEST_MIME_TYPES = {'application/gzip', 'application/x-gzip', 'application/x-tar'}
+_BENCHMARK_IMPORTS_DIR = Path(DATA_DIR) / 'benchmark_imports'
+
+
+def _extract_safe(tf: tarfile.TarFile, dest: Path) -> None:
+    dest_str = str(dest.resolve())
+    for member in tf.getmembers():
+        if member.issym() or member.islnk():
+            raise ValueError(f'Archive member is a symlink: {member.name}')
+        resolved = (dest / member.name).resolve()
+        if not str(resolved).startswith(dest_str):
+            raise ValueError(f'Path traversal blocked: {member.name}')
+    tf.extractall(dest)
+
+
+def _ingest_archive(content: bytes, job_dir: Path) -> tuple[int, int]:
+    """Extract archive and parse JSONL files. Returns (files_processed, records_parsed)."""
+    job_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(content)) as tf:
+        _extract_safe(tf, job_dir)
+
+    files_processed = 0
+    records: list[dict] = []
+    for path in sorted(job_dir.rglob('*.jsonl')):
+        files_processed += 1
+        with open(path, encoding='utf-8') as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    records.append(json.loads(line))
+    return files_processed, records
+
+
+class BenchmarkIngestResponse(BaseModel):
+    job_id: str
+    files_processed: int
+    records_inserted: int
+
+
+@router.post('/benchmark/ingest', response_model=BenchmarkIngestResponse)
+async def benchmark_ingest(
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Ingest a .tar.gz of JSONL evaluation records into the feedback table (admin only)."""
+    content = await file.read()
+
+    import magic
+
+    mime = magic.from_buffer(content[:2048], mime=True)
+    if mime not in _ALLOWED_INGEST_MIME_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f'Expected a gzip/tar archive, got: {mime}',
+        )
+
+    job_id = str(uuid.uuid4())
+    job_dir = _BENCHMARK_IMPORTS_DIR / job_id
+
+    try:
+        files_processed, records = await run_in_threadpool(_ingest_archive, content, job_dir)
+    except (tarfile.TarError, ValueError, json.JSONDecodeError) as e:
+        log.error(f'benchmark/ingest extraction failed (job {job_id}): {e}')
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+    inserted = await Feedbacks.bulk_insert_feedbacks(records=records, db=db)
+    return BenchmarkIngestResponse(job_id=job_id, files_processed=files_processed, records_inserted=inserted)
 
 
 class BenchmarkQueryResponse(BaseModel):
