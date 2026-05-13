@@ -1,10 +1,14 @@
 import io
+import ipaddress
 import json
+import socket
 import tarfile
 import uuid
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 import logging
+import requests as _requests
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
@@ -24,7 +28,7 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import DATA_DIR
+from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL, DATA_DIR
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.redis import get_redis_client
@@ -45,6 +49,51 @@ _ALLOWED_MIME = frozenset({'application/gzip', 'application/x-gzip'})
 benchmark_ingest_rate_limiter = RateLimiter(
     redis_client=get_redis_client(), limit=5, window=3600
 )
+
+_MAX_NOTIFY_URL_LENGTH = 2048
+_PRIVATE_NETWORKS = [
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('127.0.0.0/8'),
+    ipaddress.ip_network('169.254.0.0/16'),
+    ipaddress.ip_network('100.64.0.0/10'),
+    ipaddress.ip_network('::1/128'),
+    ipaddress.ip_network('fc00::/7'),
+    ipaddress.ip_network('fe80::/10'),
+]
+
+
+def _validate_notification_url(url: str) -> None:
+    if len(url) > _MAX_NOTIFY_URL_LENGTH:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='URL too long')
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid URL')
+    if parsed.scheme != 'https':
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='URL must use HTTPS')
+    hostname = parsed.hostname
+    if not hostname:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='URL must have a valid hostname')
+    try:
+        addr_infos = socket.getaddrinfo(hostname, None)
+    except socket.gaierror:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='URL hostname could not be resolved')
+    for ai in addr_infos:
+        ip = ipaddress.ip_address(ai[4][0])
+        if ip.is_loopback or ip.is_link_local or ip.is_private or any(ip in net for net in _PRIVATE_NETWORKS):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='URL must not target a private network address')
+
+
+def _send_slack_notification_sync(files_processed: int, records_inserted: int, records_skipped: int) -> None:
+    from slack_sdk.webhook import WebhookClient
+    client = WebhookClient(BENCHMARK_SLACK_WEBHOOK_URL)
+    resp = client.send(
+        text=f'Benchmark ingest completed: {files_processed} file(s) processed, {records_inserted} record(s) inserted, {records_skipped} skipped.'
+    )
+    if resp.status_code != 200:
+        log.warning('benchmark_ingest: Slack notification returned non-200 status %d', resp.status_code)
 
 
 # Leaderboard Elo Rating Computation
@@ -368,12 +417,44 @@ async def benchmark_ingest(
         job_id, files_processed, records_inserted, records_skipped,
     )
 
+    if BENCHMARK_SLACK_WEBHOOK_URL:
+        try:
+            await run_in_threadpool(
+                _send_slack_notification_sync, files_processed, records_inserted, records_skipped
+            )
+        except Exception:
+            log.warning('benchmark_ingest: Slack notification failed for job %s', job_id)
+
     return BenchmarkIngestResponse(
         job_id=job_id,
         files_processed=files_processed,
         records_inserted=records_inserted,
         records_skipped=records_skipped,
     )
+
+
+class NotifyTestRequest(BaseModel):
+    target_url: str
+
+
+class NotifyTestResponse(BaseModel):
+    status_code: int
+
+
+@router.post('/benchmark/notify-test', response_model=NotifyTestResponse)
+async def benchmark_notify_test(
+    body: NotifyTestRequest,
+    user=Depends(get_admin_user),
+):
+    _validate_notification_url(body.target_url)
+    try:
+        resp = await run_in_threadpool(
+            _requests.get, body.target_url, timeout=5, allow_redirects=False
+        )
+        return NotifyTestResponse(status_code=resp.status_code)
+    except _requests.exceptions.RequestException:
+        log.warning('benchmark_notify_test: probe failed for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='Target URL is not reachable')
 
 
 @router.get('/leaderboard', response_model=LeaderboardResponse)
