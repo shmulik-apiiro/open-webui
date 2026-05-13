@@ -111,6 +111,30 @@ def _remove_if_exists(path: str) -> None:
         log.warning('benchmark_export_download: could not remove temp file')
 
 
+def _capture_benchmark_event(operation: str, user_id: str, **kwargs: object) -> None:
+    try:
+        import sentry_sdk
+    except ImportError:
+        return
+    # Explicit allowlist — never include email addresses, request bodies, or secrets
+    payload: dict = {'operation': operation, 'user_id': user_id}
+    for field in ('job_id', 'record_count', 's3_key', 'label', 'files_processed', 'records_skipped'):
+        if field in kwargs:
+            payload[field] = kwargs[field]
+    if 'formula' in kwargs:
+        formula = str(kwargs['formula'])
+        payload['formula'] = formula[:200]
+        payload['formula_len'] = len(formula)
+    try:
+        with sentry_sdk.new_scope() as scope:
+            scope.set_tag('benchmark.operation', operation)
+            scope.set_context('benchmark', payload)
+            scope.set_user({'id': user_id})
+            scope.capture_message(f'benchmark.{operation}', level='info')
+    except Exception:
+        log.debug('_capture_benchmark_event: sentry call failed, ignoring')
+
+
 def _mask_email(email: str) -> str:
     if '@' not in email:
         return '***'
@@ -494,6 +518,11 @@ async def benchmark_ingest(
         except Exception:
             log.warning('benchmark_ingest: Slack notification failed for job %s', job_id)
 
+    _capture_benchmark_event(
+        'ingest', user.id,
+        job_id=job_id, record_count=records_inserted,
+        files_processed=files_processed, records_skipped=records_skipped,
+    )
     return BenchmarkIngestResponse(
         job_id=job_id,
         files_processed=files_processed,
@@ -680,6 +709,10 @@ async def benchmark_export(
     if not export:
         log.warning('benchmark_export: failed to persist export record for admin %s', user.id)
 
+    _capture_benchmark_event(
+        'export', user.id,
+        s3_key=s3_key, label=body.label, record_count=len(feedbacks),
+    )
     return ExportResponse(s3_key=s3_key, record_count=len(feedbacks))
 
 
@@ -867,6 +900,7 @@ async def benchmark_score(
         'benchmark_score: admin %s evaluated formula on %d records, result=%.6g',
         user.id, len(records), result,
     )
+    _capture_benchmark_event('score', user.id, record_count=len(records), formula=body.formula)
     return ScoreResponse(result=result)
 
 

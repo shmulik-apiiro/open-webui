@@ -154,6 +154,9 @@ slack-sdk==3.34.0
 ## Email delivery
 sendgrid==6.11.0
 
+## Error tracking
+sentry-sdk==2.27.0
+
 ## Trace
 opentelemetry-api==1.40.0
 opentelemetry-sdk==1.40.0

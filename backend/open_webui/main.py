@@ -533,6 +533,7 @@ from open_webui.env import (
     LOG_FORMAT,
     # OAuth Back-Channel Logout
     ENABLE_OAUTH_BACKCHANNEL_LOGOUT,
+    SENTRY_DSN,
 )
 
 
@@ -787,6 +788,32 @@ if ENABLE_OTEL:
     from open_webui.utils.telemetry.setup import setup as setup_opentelemetry
 
     setup_opentelemetry(app=app, db_engine=engine)
+
+
+########################################
+#
+# SENTRY
+#
+########################################
+
+if SENTRY_DSN:
+    import sentry_sdk
+
+    def _sentry_before_send(event: dict, hint: dict) -> dict:
+        # Strip local variable captures from stack frames — may contain request data or secrets
+        for exc_val in (event.get('exception') or {}).get('values') or []:
+            for frame in (exc_val.get('stacktrace') or {}).get('frames') or []:
+                frame.pop('vars', None)
+        # Remove any PII from the user context that the SDK may have auto-collected
+        if 'user' in event:
+            event['user'] = {'id': event['user'].get('id', '')}
+        return event
+
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        send_default_pii=False,
+        before_send=_sentry_before_send,
+    )
 
 
 ########################################
