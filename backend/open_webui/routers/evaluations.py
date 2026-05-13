@@ -204,6 +204,23 @@ class LeaderboardResponse(BaseModel):
     entries: list[LeaderboardEntry]
 
 
+@router.get('/benchmark/query', response_model=list[FeedbackModel])
+async def benchmark_query(
+    where: str,
+    limit: int = 100,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    try:
+        return await Feedbacks.query_feedbacks(where=where, limit=limit, db=db)
+    except ValueError as e:
+        log.warning('benchmark_query: invalid filter expression submitted by admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception:
+        log.exception('benchmark_query: unexpected error for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+
+
 @router.get('/leaderboard', response_model=LeaderboardResponse)
 async def get_leaderboard(
     query: Optional[str] = None,

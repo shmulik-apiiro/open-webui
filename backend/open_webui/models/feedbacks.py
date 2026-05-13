@@ -1,9 +1,10 @@
 import logging
+import re
 import time
 import uuid
 from typing import Optional
 
-from sqlalchemy import select, delete, func
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.models.users import User, UserModel
@@ -137,6 +138,94 @@ class ModelHistoryEntry(BaseModel):
 class ModelHistoryResponse(BaseModel):
     model_id: str
     history: list[ModelHistoryEntry]
+
+
+_COLUMN_MAP = {
+    'id': Feedback.id,
+    'user_id': Feedback.user_id,
+    'version': Feedback.version,
+    'type': Feedback.type,
+    'created_at': Feedback.created_at,
+    'updated_at': Feedback.updated_at,
+    'model_id': Feedback.data['model_id'].as_string(),
+    'rating': Feedback.data['rating'].as_string(),
+}
+
+# Regex matches one condition: <word_col> <op> <quoted_string|number>
+# Quoted values use single quotes with no embedded single quotes.
+# Operator set is fixed by the alternation — no other operators can slip through.
+_CONDITION_RE = re.compile(
+    r"(\w+)\s*(=|!=|>=|<=|>|<|LIKE|ILIKE)\s*('[^']*'|\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+
+
+def _parse_where_clause(where: str):
+    """
+    Parse a structured WHERE expression (e.g. "type = 'rating' AND created_at > 0")
+    into a SQLAlchemy filter clause.  Column names and operators are validated
+    against an explicit allowlist; values are bound via SQLAlchemy parameterization.
+    Raises ValueError with a safe message on any invalid input.
+    """
+    where = where.strip()
+    matches = list(_CONDITION_RE.finditer(where))
+    if not matches:
+        raise ValueError('Empty or invalid WHERE clause')
+
+    conjunctions: list[str] = []
+    expected_start = 0
+    for i, m in enumerate(matches):
+        gap = where[expected_start : m.start()].strip().upper()
+        if i == 0:
+            if gap:
+                raise ValueError('Unexpected content before first condition')
+        else:
+            if gap not in ('AND', 'OR'):
+                raise ValueError('Expected AND or OR between conditions')
+            conjunctions.append(gap)
+        expected_start = m.end()
+
+    if where[expected_start:].strip():
+        raise ValueError('Unexpected trailing content in WHERE clause')
+
+    conditions = []
+    for m in matches:
+        col_name, op, val_str = m.groups()
+        col_name = col_name.lower()
+        op = op.upper()
+
+        if col_name not in _COLUMN_MAP:
+            raise ValueError(f'Unknown column: {col_name!r}')
+
+        col_expr = _COLUMN_MAP[col_name]
+        value: int | float | str = val_str[1:-1] if val_str.startswith("'") else (
+            int(val_str) if '.' not in val_str else float(val_str)
+        )
+
+        if op == '=':
+            cond = col_expr == value
+        elif op == '!=':
+            cond = col_expr != value
+        elif op == '>':
+            cond = col_expr > value
+        elif op == '<':
+            cond = col_expr < value
+        elif op == '>=':
+            cond = col_expr >= value
+        elif op == '<=':
+            cond = col_expr <= value
+        elif op == 'LIKE':
+            cond = col_expr.like(value)
+        else:  # ILIKE
+            cond = col_expr.ilike(value)
+
+        conditions.append(cond)
+
+    result = conditions[0]
+    for i, conj in enumerate(conjunctions):
+        next_cond = conditions[i + 1]
+        result = and_(result, next_cond) if conj == 'AND' else or_(result, next_cond)
+    return result
 
 
 class FeedbackTable:
@@ -430,6 +519,18 @@ class FeedbackTable:
 
             await db.commit()
             return FeedbackModel.model_validate(feedback)
+
+    async def query_feedbacks(
+        self,
+        where: str,
+        limit: int = 100,
+        db: Optional[AsyncSession] = None,
+    ) -> list[FeedbackModel]:
+        filter_clause = _parse_where_clause(where)
+        async with get_async_db_context(db) as db:
+            stmt = select(Feedback).where(filter_clause).limit(max(1, min(limit, 1000)))
+            result = await db.execute(stmt)
+            return [FeedbackModel.model_validate(fb) for fb in result.scalars().all()]
 
     async def delete_feedback_by_id(self, id: str, db: Optional[AsyncSession] = None) -> bool:
         async with get_async_db_context(db) as db:
