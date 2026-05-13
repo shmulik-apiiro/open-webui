@@ -1054,6 +1054,7 @@ EXTERNAL_PWA_MANIFEST_URL = os.environ.get('EXTERNAL_PWA_MANIFEST_URL')
 
 BENCHMARK_SLACK_WEBHOOK_URL = os.environ.get('BENCHMARK_SLACK_WEBHOOK_URL', '')
 SENDGRID_API_KEY = os.environ.get('SENDGRID_API_KEY', '')
+SENTRY_DSN = os.environ.get('SENTRY_DSN', '')
 
 ####################################
 # GROUP DEFAULTS

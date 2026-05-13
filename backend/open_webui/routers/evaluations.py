@@ -32,7 +32,7 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL, WEBUI_SECRET_KEY, SENDGRID_API_KEY
+from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL, WEBUI_SECRET_KEY, SENDGRID_API_KEY, SENTRY_DSN
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.internal.db import get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -310,6 +310,34 @@ _BENCHMARK_IMPORTS_DIR = Path(DATA_DIR) / 'benchmark_imports'
 _EXPORT_TOKEN_MAX_AGE = 900  # 15 minutes
 _export_token_serializer = URLSafeTimedSerializer(WEBUI_SECRET_KEY, salt='benchmark-export-download')
 
+# Fields that must never be forwarded to third-party services such as Sentry.
+_SENSITIVE_BODY_FIELDS: frozenset[str] = frozenset({
+    'client_secret', 'password', 'api_key', 'secret',
+    'token', 'access_token', 'refresh_token',
+})
+
+
+def _scrub_body(body: dict) -> dict:
+    """Return body with known credential fields replaced by '***'."""
+    return {k: '***' if k in _SENSITIVE_BODY_FIELDS else v for k, v in body.items()}
+
+
+def _sentry_capture(operation: str, extras: dict) -> None:
+    """Send a structured info message to Sentry if a DSN is configured.
+
+    Importing sentry_sdk lazily means the package is only required at runtime
+    when SENTRY_DSN is actually set; callers never need to guard the call site.
+    """
+    if not SENTRY_DSN:
+        return
+    import sentry_sdk
+
+    with sentry_sdk.new_scope() as scope:
+        scope.set_tag('operation', f'benchmark.{operation}')
+        for k, v in extras.items():
+            scope.set_extra(k, v)
+        scope.capture_message(f'benchmark.{operation}', level='info')
+
 
 def _notify_slack(webhook_url: str, job_id: str, records_inserted: int) -> None:
     from slack_sdk.webhook import WebhookClient
@@ -397,7 +425,15 @@ async def benchmark_ingest(
 ):
     """Ingest a .tar.gz of JSONL evaluation records into the feedback table (admin only)."""
     content = await file.read()
-    return await _run_ingest_pipeline(content, db, source='ingest')
+    result = await _run_ingest_pipeline(content, db, source='ingest')
+    _sentry_capture('ingest', {
+        'job_id': result.job_id,
+        'files_processed': result.files_processed,
+        'records_inserted': result.records_inserted,
+        'user_id': user.id,
+        'request': {'filename': file.filename, 'content_type': file.content_type},
+    })
+    return result
 
 
 class OAuthImportForm(BaseModel):
@@ -437,7 +473,15 @@ async def benchmark_import_oauth(
         log.error(f'benchmark/import-oauth fetch failed (url={form_data.provider_url!r}): {e}')
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
 
-    return await _run_ingest_pipeline(content, db, source='import-oauth')
+    result = await _run_ingest_pipeline(content, db, source='import-oauth')
+    _sentry_capture('import-oauth', {
+        'job_id': result.job_id,
+        'files_processed': result.files_processed,
+        'records_inserted': result.records_inserted,
+        'user_id': user.id,
+        'request': _scrub_body(form_data.model_dump()),
+    })
+    return result
 
 
 class BenchmarkExportForm(BaseModel):
@@ -486,6 +530,13 @@ async def benchmark_export(
     record = await BenchmarkExports.insert_export(
         user_id=user.id, label=form_data.label, s3_key=s3_key, db=db
     )
+    _sentry_capture('export', {
+        'export_key': record.s3_key,
+        'label': record.label,
+        'records_serialised': len(feedbacks),
+        'user_id': user.id,
+        'request': form_data.model_dump(),
+    })
     return record
 
 
@@ -570,6 +621,13 @@ async def benchmark_score(
         result = await run_in_threadpool(evaluate_formula, form_data.formula, form_data.dataset)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    _sentry_capture('score', {
+        'formula': form_data.formula,
+        'result': result,
+        'dataset_size': len(form_data.dataset),
+        'user_id': user.id,
+        'request': {'formula': form_data.formula, 'dataset_size': len(form_data.dataset)},
+    })
     return BenchmarkScoreResponse(result=result)
 
 
