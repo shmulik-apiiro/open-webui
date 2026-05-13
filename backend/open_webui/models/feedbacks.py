@@ -498,3 +498,52 @@ class FeedbackTable:
 
 
 Feedbacks = FeedbackTable()
+
+
+##########################
+# Benchmark Export DB Schema
+##########################
+
+
+class BenchmarkExport(Base):
+    __tablename__ = 'benchmark_export'
+    id = Column(Text, primary_key=True, unique=True)
+    user_id = Column(Text)
+    label = Column(Text)
+    s3_key = Column(Text)
+    created_at = Column(BigInteger)
+
+
+class BenchmarkExportModel(BaseModel):
+    id: str
+    user_id: str
+    label: str
+    s3_key: str
+    created_at: int
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class BenchmarkExportTable:
+    async def insert_export(
+        self,
+        user_id: str,
+        label: str,
+        s3_key: str,
+        db: Optional[AsyncSession] = None,
+    ) -> Optional[BenchmarkExportModel]:
+        async with get_async_db_context(db) as db:
+            record = BenchmarkExport(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                label=label,
+                s3_key=s3_key,
+                created_at=int(time.time()),
+            )
+            db.add(record)
+            await db.commit()
+            await db.refresh(record)
+            return BenchmarkExportModel.model_validate(record)
+
+
+BenchmarkExports = BenchmarkExportTable()

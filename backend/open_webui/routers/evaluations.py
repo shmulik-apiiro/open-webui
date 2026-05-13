@@ -2,7 +2,9 @@ from typing import Optional
 import io
 import json
 import logging
+import re
 import tarfile
+import time
 import uuid
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, status, Request, UploadFile
@@ -21,6 +23,8 @@ from open_webui.models.feedbacks import (
     ModelHistoryEntry,
     ModelHistoryResponse,
     Feedbacks,
+    BenchmarkExportModel,
+    BenchmarkExports,
 )
 
 from open_webui.constants import ERROR_MESSAGES
@@ -379,6 +383,55 @@ async def benchmark_ingest(
             log.error(f'benchmark/ingest Slack notification failed (job {job_id}): {e}')
 
     return BenchmarkIngestResponse(job_id=job_id, files_processed=files_processed, records_inserted=inserted)
+
+
+class BenchmarkExportForm(BaseModel):
+    label: str
+
+
+@router.post('/benchmark/export', response_model=BenchmarkExportModel)
+async def benchmark_export(
+    form_data: BenchmarkExportForm,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Serialise all feedback rows as Parquet and upload to S3 (admin only)."""
+    from open_webui.storage.provider import Storage, S3StorageProvider
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if not isinstance(Storage, S3StorageProvider):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='S3 storage provider must be configured for benchmark export',
+        )
+
+    feedbacks = await Feedbacks.get_all_feedbacks(db=db)
+    rows = [f.model_dump() for f in feedbacks]
+
+    buf = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist(rows), buf)
+    parquet_bytes = buf.getvalue()
+
+    safe_label = re.sub(r'[^a-zA-Z0-9_-]', '-', form_data.label.strip())[:64] or 'unlabeled'
+    s3_key = f'benchmark-exports/{safe_label}/{int(time.time())}-{user.id}.parquet'
+
+    try:
+        await run_in_threadpool(
+            lambda: Storage.s3_client.put_object(
+                Body=parquet_bytes,
+                Bucket=Storage.bucket_name,
+                Key=s3_key,
+            )
+        )
+    except Exception as e:
+        log.error(f'benchmark/export S3 upload failed: {e}')
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
+
+    record = await BenchmarkExports.insert_export(
+        user_id=user.id, label=form_data.label, s3_key=s3_key, db=db
+    )
+    return record
 
 
 class NotifyTestForm(BaseModel):
