@@ -597,6 +597,15 @@ class FeedbackTable:
             await db.commit()
             return result.rowcount > 0
 
+    async def get_recent_feedback_count(
+        self, since_ts: int, db: Optional[AsyncSession] = None
+    ) -> int:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(func.count()).select_from(Feedback).where(Feedback.created_at >= since_ts)
+            )
+            return result.scalar_one() or 0
+
 
 Feedbacks = FeedbackTable()
 
@@ -640,6 +649,22 @@ class BenchmarkExportTable:
             )
             row = result.scalars().first()
             return BenchmarkExportModel.model_validate(row) if row else None
+
+    async def get_recent_exports(
+        self,
+        admin_user_id: str,
+        since_ts: int,
+        db: Optional[AsyncSession] = None,
+    ) -> list[BenchmarkExportModel]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(BenchmarkExport)
+                .filter_by(admin_user_id=admin_user_id)
+                .where(BenchmarkExport.created_at >= since_ts)
+                .order_by(BenchmarkExport.created_at.desc())
+            )
+            rows = result.scalars().all()
+            return [BenchmarkExportModel.model_validate(r) for r in rows]
 
     async def insert_export(
         self,

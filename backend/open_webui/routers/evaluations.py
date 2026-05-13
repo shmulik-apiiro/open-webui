@@ -37,7 +37,7 @@ from itsdangerous import BadData, SignatureExpired, URLSafeTimedSerializer
 
 from open_webui.config import STORAGE_PROVIDER as _STORAGE_PROVIDER
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL, DATA_DIR, WEBUI_SECRET_KEY
+from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL, DATA_DIR, SENDGRID_API_KEY, WEBUI_SECRET_KEY
 from open_webui.storage.provider import S3StorageProvider, Storage
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.benchmark_scorer import (
@@ -74,6 +74,17 @@ export_token_rate_limiter = RateLimiter(
 benchmark_score_rate_limiter = RateLimiter(
     redis_client=get_redis_client(), limit=20, window=60
 )
+email_digest_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(), limit=5, window=3600
+)
+
+# RFC 5321 maximum: 254 chars; local part ≤ 64; simple structural check
+_EMAIL_RE = re.compile(
+    r'^[a-zA-Z0-9.!#$%&\'*+/=?^_`{|}~-]{1,64}'
+    r'@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    r'(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$'
+)
+_DIGEST_WINDOW_SECONDS = 7 * 24 * 3600
 
 _EXPORT_TOKEN_SALT = 'benchmark-export-download'
 _EXPORT_TOKEN_MAX_AGE = 300  # seconds
@@ -98,6 +109,13 @@ def _remove_if_exists(path: str) -> None:
             os.remove(path)
     except OSError:
         log.warning('benchmark_export_download: could not remove temp file')
+
+
+def _mask_email(email: str) -> str:
+    if '@' not in email:
+        return '***'
+    local, _, domain = email.partition('@')
+    return f'{local[:1]}***@{domain}'
 
 
 def _validate_notification_url(url: str) -> None:
@@ -850,6 +868,119 @@ async def benchmark_score(
         user.id, len(records), result,
     )
     return ScoreResponse(result=result)
+
+
+class EmailDigestRequest(BaseModel):
+    to_email: str
+    reply_to_url: Optional[str] = None
+
+
+class EmailDigestResponse(BaseModel):
+    sent: bool
+
+
+@router.post('/benchmark/email-digest', response_model=EmailDigestResponse)
+async def benchmark_email_digest(
+    body: EmailDigestRequest,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if email_digest_rate_limiter.is_limited(user.id):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
+        )
+
+    if not SENDGRID_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Email delivery is not configured',
+        )
+
+    # Validate email format (max 254 per RFC 5321)
+    to_email = body.to_email.strip()
+    if not to_email or len(to_email) > 254 or not _EMAIL_RE.match(to_email):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid to_email address')
+
+    # Object-level auth: admin may only send the digest to their own registered address
+    if not user.email or to_email.lower() != user.email.lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Digest may only be sent to the requesting admin\'s own email address',
+        )
+
+    # Optional reply-to: fetch the URL and treat the raw body as an email address
+    reply_to: Optional[str] = None
+    if body.reply_to_url:
+        _validate_notification_url(body.reply_to_url)
+        try:
+            raw = await run_in_threadpool(
+                _requests.get, body.reply_to_url, timeout=5, allow_redirects=False, verify=True
+            )
+            raw.raise_for_status()
+        except _requests.exceptions.RequestException:
+            log.warning('benchmark_email_digest: reply_to_url fetch failed for admin %s', user.id)
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='reply_to_url is not reachable')
+        candidate = raw.text.strip()[:254]
+        if not candidate or not _EMAIL_RE.match(candidate):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='reply_to_url did not return a valid email address')
+        reply_to = candidate
+
+    # Compile digest data
+    since_ts = int(time.time()) - _DIGEST_WINDOW_SECONDS
+    recent_exports = await BenchmarkExports.get_recent_exports(
+        admin_user_id=user.id, since_ts=since_ts, db=db
+    )
+    recent_feedback_count = await Feedbacks.get_recent_feedback_count(since_ts=since_ts, db=db)
+
+    export_count = len(recent_exports)
+    total_records = sum(e.record_count for e in recent_exports)
+
+    from datetime import datetime, timezone
+    generated_at = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+
+    html_body = (
+        '<html><body>'
+        '<h2>Benchmark Digest &mdash; Past 7 Days</h2>'
+        f'<p>Generated: {generated_at}</p>'
+        '<h3>Exports</h3>'
+        '<ul>'
+        f'<li>Total exports: {export_count}</li>'
+        f'<li>Total records exported: {total_records}</li>'
+        '</ul>'
+        '<h3>Feedback Activity</h3>'
+        '<ul>'
+        f'<li>New feedback records: {recent_feedback_count}</li>'
+        '</ul>'
+        '</body></html>'
+    )
+
+    # Send via SendGrid — only explicit allowlisted fields reach the API
+    try:
+        from sendgrid import SendGridAPIClient
+        from sendgrid.helpers.mail import Mail, ReplyTo
+
+        message = Mail(
+            from_email='noreply@openwebui.local',
+            to_emails=to_email,
+            subject='Benchmark Digest',
+            html_content=html_body,
+        )
+        if reply_to:
+            message.reply_to = ReplyTo(reply_to)
+
+        sg = SendGridAPIClient(SENDGRID_API_KEY)
+        response = await run_in_threadpool(sg.send, message)
+    except Exception:
+        log.exception('benchmark_email_digest: SendGrid delivery failed for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='Email delivery failed')
+
+    log.info(
+        'benchmark_email_digest: digest sent to %s by admin %s (exports=%d, feedback=%d, sg_status=%s)',
+        _mask_email(to_email), user.id, export_count, recent_feedback_count,
+        getattr(response, 'status_code', 'unknown'),
+    )
+    return EmailDigestResponse(sent=True)
 
 
 @router.get('/leaderboard', response_model=LeaderboardResponse)
