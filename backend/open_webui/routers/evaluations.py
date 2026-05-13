@@ -291,6 +291,28 @@ async def update_config(
     }
 
 
+class BenchmarkQueryResponse(BaseModel):
+    items: list[FeedbackModel]
+    count: int
+
+
+@router.get('/benchmark/query', response_model=BenchmarkQueryResponse)
+async def benchmark_query_feedbacks(
+    where: str,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Search feedback rows using a raw SQL WHERE expression (admin only)."""
+    if not where or not where.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='where parameter is required')
+    try:
+        items = await Feedbacks.query_feedbacks_by_where(where=where.strip(), db=db)
+    except Exception as e:
+        log.error(f'benchmark/query failed: {e}')
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return BenchmarkQueryResponse(items=items, count=len(items))
+
+
 @router.get('/feedbacks/models', response_model=list[str])
 async def get_feedback_model_ids(user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)):
     return await Feedbacks.get_distinct_model_ids(db=db)
