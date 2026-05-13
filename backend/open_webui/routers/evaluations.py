@@ -548,6 +548,30 @@ async def benchmark_export_download_by_token(token: str):
     return await _stream_export_file(export_key)
 
 
+class BenchmarkScoreForm(BaseModel):
+    formula: str
+    dataset: list[dict]
+
+
+class BenchmarkScoreResponse(BaseModel):
+    result: float
+
+
+@router.post('/benchmark/score', response_model=BenchmarkScoreResponse)
+async def benchmark_score(
+    form_data: BenchmarkScoreForm,
+    user=Depends(get_admin_user),
+):
+    """Evaluate a custom aggregation formula over a dataset (admin only)."""
+    from open_webui.utils.benchmark_scorer import evaluate_formula
+
+    try:
+        result = await run_in_threadpool(evaluate_formula, form_data.formula, form_data.dataset)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return BenchmarkScoreResponse(result=result)
+
+
 class NotifyTestForm(BaseModel):
     url: str
 
