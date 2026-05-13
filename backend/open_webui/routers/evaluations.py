@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, status, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from open_webui.models.users import Users, UserModel
@@ -432,6 +433,34 @@ async def benchmark_export(
         user_id=user.id, label=form_data.label, s3_key=s3_key, db=db
     )
     return record
+
+
+@router.get('/benchmark/export/download')
+async def benchmark_export_download(
+    export_key: str,
+    user=Depends(get_admin_user),
+):
+    """Stream a previously exported Parquet file from S3 as an attachment (admin only)."""
+    from open_webui.storage.provider import Storage, S3StorageProvider
+
+    if '..' in export_key or not export_key.startswith('benchmark-exports/') or not export_key.endswith('.parquet'):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid export key')
+
+    if not isinstance(Storage, S3StorageProvider):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='S3 storage provider must be configured for benchmark export download',
+        )
+
+    s3_url = f's3://{Storage.bucket_name}/{export_key}'
+    try:
+        local_path = await run_in_threadpool(Storage.get_file, s3_url)
+    except RuntimeError as e:
+        log.error(f'benchmark/export/download S3 fetch failed (key={export_key!r}): {e}')
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+
+    filename = export_key.rsplit('/', 1)[-1]
+    return FileResponse(path=local_path, media_type='application/octet-stream', filename=filename)
 
 
 class NotifyTestForm(BaseModel):
