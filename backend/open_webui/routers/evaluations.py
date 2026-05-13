@@ -58,6 +58,9 @@ _ALLOWED_MIME = frozenset({'application/gzip', 'application/x-gzip'})
 benchmark_ingest_rate_limiter = RateLimiter(
     redis_client=get_redis_client(), limit=5, window=3600
 )
+oauth_import_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(), limit=3, window=3600
+)
 
 _MAX_NOTIFY_URL_LENGTH = 2048
 _PRIVATE_NETWORKS = [
