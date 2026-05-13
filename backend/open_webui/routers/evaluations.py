@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, File, HTTPException, status, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
+from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 from pydantic import BaseModel
 
 from open_webui.models.users import Users, UserModel
@@ -30,7 +31,7 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL
+from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL, WEBUI_SECRET_KEY
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.internal.db import get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -305,6 +306,8 @@ async def update_config(
 
 _ALLOWED_INGEST_MIME_TYPES = {'application/gzip', 'application/x-gzip', 'application/x-tar'}
 _BENCHMARK_IMPORTS_DIR = Path(DATA_DIR) / 'benchmark_imports'
+_EXPORT_TOKEN_MAX_AGE = 900  # 15 minutes
+_export_token_serializer = URLSafeTimedSerializer(WEBUI_SECRET_KEY, salt='benchmark-export-download')
 
 
 def _notify_slack(webhook_url: str, job_id: str, records_inserted: int) -> None:
@@ -485,12 +488,7 @@ async def benchmark_export(
     return record
 
 
-@router.get('/benchmark/export/download')
-async def benchmark_export_download(
-    export_key: str,
-    user=Depends(get_admin_user),
-):
-    """Stream a previously exported Parquet file from S3 as an attachment (admin only)."""
+async def _stream_export_file(export_key: str) -> FileResponse:
     from open_webui.storage.provider import Storage, S3StorageProvider
 
     if '..' in export_key or not export_key.startswith('benchmark-exports/') or not export_key.endswith('.parquet'):
@@ -511,6 +509,43 @@ async def benchmark_export_download(
 
     filename = export_key.rsplit('/', 1)[-1]
     return FileResponse(path=local_path, media_type='application/octet-stream', filename=filename)
+
+
+@router.get('/benchmark/export/download')
+async def benchmark_export_download(
+    export_key: str,
+    user=Depends(get_admin_user),
+):
+    """Stream a previously exported Parquet file from S3 as an attachment (admin only)."""
+    return await _stream_export_file(export_key)
+
+
+class ExportTokenResponse(BaseModel):
+    token: str
+
+
+@router.get('/benchmark/export/token', response_model=ExportTokenResponse)
+async def benchmark_export_token(
+    export_key: str,
+    user=Depends(get_admin_user),
+):
+    """Issue a short-lived signed download token for an export key (admin only)."""
+    if '..' in export_key or not export_key.startswith('benchmark-exports/') or not export_key.endswith('.parquet'):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid export key')
+    token = _export_token_serializer.dumps(export_key)
+    return ExportTokenResponse(token=token)
+
+
+@router.get('/benchmark/export/download-by-token')
+async def benchmark_export_download_by_token(token: str):
+    """Stream an exported Parquet file using a previously issued download token."""
+    try:
+        export_key = _export_token_serializer.loads(token, max_age=_EXPORT_TOKEN_MAX_AGE)
+    except SignatureExpired:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Download token has expired')
+    except BadSignature:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid download token')
+    return await _stream_export_file(export_key)
 
 
 class NotifyTestForm(BaseModel):
