@@ -7,6 +7,7 @@ import tarfile
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, File, HTTPException, status, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
@@ -348,15 +349,13 @@ class BenchmarkIngestResponse(BaseModel):
     records_inserted: int
 
 
-@router.post('/benchmark/ingest', response_model=BenchmarkIngestResponse)
-async def benchmark_ingest(
-    file: UploadFile = File(...),
-    user=Depends(get_admin_user),
-    db: AsyncSession = Depends(get_async_session),
-):
-    """Ingest a .tar.gz of JSONL evaluation records into the feedback table (admin only)."""
-    content = await file.read()
-
+async def _run_ingest_pipeline(
+    content: bytes,
+    db: AsyncSession,
+    *,
+    source: str = 'ingest',
+) -> BenchmarkIngestResponse:
+    """Shared post-download pipeline: MIME check → unpack → bulk insert → Slack notify."""
     import magic
 
     mime = magic.from_buffer(content[:2048], mime=True)
@@ -372,7 +371,7 @@ async def benchmark_ingest(
     try:
         files_processed, records = await run_in_threadpool(_ingest_archive, content, job_dir)
     except (tarfile.TarError, ValueError, json.JSONDecodeError) as e:
-        log.error(f'benchmark/ingest extraction failed (job {job_id}): {e}')
+        log.error(f'benchmark/{source} extraction failed (job {job_id}): {e}')
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
     inserted = await Feedbacks.bulk_insert_feedbacks(records=records, db=db)
@@ -381,9 +380,60 @@ async def benchmark_ingest(
         try:
             await run_in_threadpool(_notify_slack, BENCHMARK_SLACK_WEBHOOK_URL, job_id, inserted)
         except Exception as e:
-            log.error(f'benchmark/ingest Slack notification failed (job {job_id}): {e}')
+            log.error(f'benchmark/{source} Slack notification failed (job {job_id}): {e}')
 
     return BenchmarkIngestResponse(job_id=job_id, files_processed=files_processed, records_inserted=inserted)
+
+
+@router.post('/benchmark/ingest', response_model=BenchmarkIngestResponse)
+async def benchmark_ingest(
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Ingest a .tar.gz of JSONL evaluation records into the feedback table (admin only)."""
+    content = await file.read()
+    return await _run_ingest_pipeline(content, db, source='ingest')
+
+
+class OAuthImportForm(BaseModel):
+    provider_url: str
+    client_id: str
+    client_secret: str
+
+
+@router.post('/benchmark/import-oauth', response_model=BenchmarkIngestResponse)
+async def benchmark_import_oauth(
+    form_data: OAuthImportForm,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Fetch a benchmark archive from an OAuth 2.0 client-credentials provider (admin only)."""
+    from authlib.integrations.httpx_client import AsyncOAuth2Client
+
+    parsed = urlparse(form_data.provider_url)
+    if parsed.scheme not in ('http', 'https'):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='provider_url must use http or https',
+        )
+
+    try:
+        async with AsyncOAuth2Client(
+            client_id=form_data.client_id,
+            client_secret=form_data.client_secret,
+        ) as client:
+            await client.fetch_token(form_data.provider_url, grant_type='client_credentials')
+            response = await client.get(form_data.provider_url)
+            response.raise_for_status()
+            content = response.content
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.error(f'benchmark/import-oauth fetch failed (url={form_data.provider_url!r}): {e}')
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
+
+    return await _run_ingest_pipeline(content, db, source='import-oauth')
 
 
 class BenchmarkExportForm(BaseModel):
