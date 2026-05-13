@@ -1049,6 +1049,12 @@ PIP_PACKAGE_INDEX_OPTIONS = os.getenv('PIP_PACKAGE_INDEX_OPTIONS', '').split()
 EXTERNAL_PWA_MANIFEST_URL = os.environ.get('EXTERNAL_PWA_MANIFEST_URL')
 
 ####################################
+# BENCHMARK
+####################################
+
+BENCHMARK_SLACK_WEBHOOK_URL = os.environ.get('BENCHMARK_SLACK_WEBHOOK_URL', '')
+
+####################################
 # GROUP DEFAULTS
 ####################################
 

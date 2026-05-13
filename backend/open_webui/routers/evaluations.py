@@ -24,7 +24,7 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import DATA_DIR
+from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.internal.db import get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -301,6 +301,13 @@ _ALLOWED_INGEST_MIME_TYPES = {'application/gzip', 'application/x-gzip', 'applica
 _BENCHMARK_IMPORTS_DIR = Path(DATA_DIR) / 'benchmark_imports'
 
 
+def _notify_slack(webhook_url: str, job_id: str, records_inserted: int) -> None:
+    from slack_sdk.webhook import WebhookClient
+
+    client = WebhookClient(webhook_url)
+    client.send(text=f'Benchmark ingest complete: job `{job_id}` inserted {records_inserted} records.')
+
+
 def _extract_safe(tf: tarfile.TarFile, dest: Path) -> None:
     dest_str = str(dest.resolve())
     for member in tf.getmembers():
@@ -364,7 +371,37 @@ async def benchmark_ingest(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
     inserted = await Feedbacks.bulk_insert_feedbacks(records=records, db=db)
+
+    if BENCHMARK_SLACK_WEBHOOK_URL:
+        try:
+            await run_in_threadpool(_notify_slack, BENCHMARK_SLACK_WEBHOOK_URL, job_id, inserted)
+        except Exception as e:
+            log.error(f'benchmark/ingest Slack notification failed (job {job_id}): {e}')
+
     return BenchmarkIngestResponse(job_id=job_id, files_processed=files_processed, records_inserted=inserted)
+
+
+class NotifyTestForm(BaseModel):
+    url: str
+
+
+class NotifyTestResponse(BaseModel):
+    status_code: int
+
+
+@router.post('/benchmark/notify-test', response_model=NotifyTestResponse)
+async def benchmark_notify_test(
+    form_data: NotifyTestForm,
+    user=Depends(get_admin_user),
+):
+    """Probe a URL to verify a notification destination is reachable (admin only)."""
+    import requests
+
+    try:
+        resp = requests.get(form_data.url, timeout=10)
+        return NotifyTestResponse(status_code=resp.status_code)
+    except requests.RequestException as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
 class BenchmarkQueryResponse(BaseModel):
