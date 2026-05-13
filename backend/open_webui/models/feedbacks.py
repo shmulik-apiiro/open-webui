@@ -599,3 +599,60 @@ class FeedbackTable:
 
 
 Feedbacks = FeedbackTable()
+
+
+####################
+# BenchmarkExport DB Schema
+####################
+
+
+class BenchmarkExport(Base):
+    __tablename__ = 'benchmark_export'
+    id = Column(Text, primary_key=True)
+    admin_user_id = Column(Text, nullable=False)
+    label = Column(Text, nullable=False)
+    s3_key = Column(Text, nullable=False, unique=True)
+    record_count = Column(BigInteger, nullable=False, default=0)
+    created_at = Column(BigInteger, nullable=False)
+
+
+class BenchmarkExportModel(BaseModel):
+    id: str
+    admin_user_id: str
+    label: str
+    s3_key: str
+    record_count: int
+    created_at: int
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class BenchmarkExportTable:
+    async def insert_export(
+        self,
+        admin_user_id: str,
+        label: str,
+        s3_key: str,
+        record_count: int,
+        db: Optional[AsyncSession] = None,
+    ) -> Optional[BenchmarkExportModel]:
+        async with get_async_db_context(db) as db:
+            row = BenchmarkExport(
+                id=str(uuid.uuid4()),
+                admin_user_id=admin_user_id,
+                label=label,
+                s3_key=s3_key,
+                record_count=record_count,
+                created_at=int(time.time()),
+            )
+            try:
+                db.add(row)
+                await db.commit()
+                await db.refresh(row)
+                return BenchmarkExportModel.model_validate(row)
+            except Exception:
+                log.exception('insert_export: database error')
+                return None
+
+
+BenchmarkExports = BenchmarkExportTable()

@@ -1,13 +1,17 @@
 import io
 import ipaddress
 import json
+import re
 import socket
 import tarfile
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 import logging
+import pyarrow as pa
+import pyarrow.parquet as pq
 import requests as _requests
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
@@ -15,6 +19,7 @@ from pydantic import BaseModel
 
 from open_webui.models.users import Users, UserModel
 from open_webui.models.feedbacks import (
+    BenchmarkExports,
     FeedbackIdResponse,
     FeedbackModel,
     FeedbackResponse,
@@ -27,8 +32,10 @@ from open_webui.models.feedbacks import (
     Feedbacks,
 )
 
+from open_webui.config import STORAGE_PROVIDER as _STORAGE_PROVIDER
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL, DATA_DIR
+from open_webui.storage.provider import S3StorageProvider, Storage
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.redis import get_redis_client
@@ -42,6 +49,7 @@ router = APIRouter()
 
 _BENCHMARK_IMPORT_DIR = DATA_DIR / 'benchmark_imports'
 _MAX_UPLOAD_BYTES = 50 * 1024 * 1024       # 50 MB compressed
+_LABEL_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$')
 _MAX_ARCHIVE_MEMBERS = 100
 _MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB uncompressed
 _ALLOWED_MIME = frozenset({'application/gzip', 'application/x-gzip'})
@@ -455,6 +463,106 @@ async def benchmark_notify_test(
     except _requests.exceptions.RequestException:
         log.warning('benchmark_notify_test: probe failed for admin %s', user.id)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='Target URL is not reachable')
+
+
+_EXPORT_SCHEMA = pa.schema([
+    pa.field('id', pa.string()),
+    pa.field('type', pa.string()),
+    pa.field('model_id', pa.string()),
+    pa.field('rating', pa.string()),
+    pa.field('sibling_model_ids', pa.string()),
+    pa.field('arena', pa.bool_()),
+    pa.field('tags', pa.string()),
+    pa.field('created_at', pa.int64()),
+    pa.field('updated_at', pa.int64()),
+])
+
+
+class ExportRequest(BaseModel):
+    label: str
+
+
+class ExportResponse(BaseModel):
+    s3_key: str
+    record_count: int
+
+
+@router.post('/benchmark/export', response_model=ExportResponse)
+async def benchmark_export(
+    body: ExportRequest,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if not _LABEL_RE.match(body.label):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='label must be 1-64 characters: letters, digits, hyphens, underscores; must start with a letter or digit',
+        )
+
+    if _STORAGE_PROVIDER != 's3' or not isinstance(Storage, S3StorageProvider):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='S3 storage is not configured',
+        )
+
+    try:
+        feedbacks = await Feedbacks.get_all_feedbacks(db=db)
+    except Exception:
+        log.exception('benchmark_export: failed to fetch feedback rows for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+
+    rows: dict[str, list] = {name: [] for name in _EXPORT_SCHEMA.names}
+    for fb in feedbacks:
+        data = fb.data or {}
+        meta = fb.meta or {}
+        rows['id'].append(fb.id)
+        rows['type'].append(fb.type or '')
+        rows['model_id'].append(str(data.get('model_id') or ''))
+        rows['rating'].append(str(data.get('rating') or ''))
+        rows['sibling_model_ids'].append(json.dumps(data.get('sibling_model_ids') or []))
+        rows['arena'].append(bool(meta.get('arena', False)))
+        rows['tags'].append(json.dumps(meta.get('tags') or []))
+        rows['created_at'].append(int(fb.created_at or 0))
+        rows['updated_at'].append(int(fb.updated_at or 0))
+
+    table = pa.table(rows, schema=_EXPORT_SCHEMA)
+
+    buf = io.BytesIO()
+    try:
+        pq.write_table(table, buf)
+    except Exception:
+        log.exception('benchmark_export: Parquet serialisation failed for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+
+    prefix = Storage.key_prefix.strip('/') if Storage.key_prefix else ''
+    timestamp = int(time.time())
+    key_parts = [p for p in [prefix, 'benchmark-exports', body.label, f'{timestamp}-{user.id}.parquet'] if p]
+    s3_key = '/'.join(key_parts)
+
+    try:
+        Storage.s3_client.put_object(
+            Bucket=Storage.bucket_name,
+            Key=s3_key,
+            Body=buf.getvalue(),
+            ContentType='application/octet-stream',
+        )
+    except Exception:
+        log.exception('benchmark_export: S3 upload failed for admin %s', user.id)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=ERROR_MESSAGES.DEFAULT())
+
+    log.info('benchmark_export: uploaded %d records to S3 key %s for admin %s', len(feedbacks), s3_key, user.id)
+
+    export = await BenchmarkExports.insert_export(
+        admin_user_id=user.id,
+        label=body.label,
+        s3_key=s3_key,
+        record_count=len(feedbacks),
+        db=db,
+    )
+    if not export:
+        log.warning('benchmark_export: failed to persist export record for admin %s', user.id)
+
+    return ExportResponse(s3_key=s3_key, record_count=len(feedbacks))
 
 
 @router.get('/leaderboard', response_model=LeaderboardResponse)
