@@ -291,6 +291,18 @@ async def update_config(
     }
 
 
+@router.get('/benchmark/query', response_model=list[FeedbackModel])
+async def query_benchmark_feedbacks(
+    where: str,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Query feedback records using a raw WHERE filter expression."""
+    if not where or not where.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='where parameter is required')
+    return await Feedbacks.query_feedbacks_by_where(where=where, db=db)
+
+
 @router.get('/feedbacks/models', response_model=list[str])
 async def get_feedback_model_ids(user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)):
     return await Feedbacks.get_distinct_model_ids(db=db)
