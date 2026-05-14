@@ -1,6 +1,6 @@
 from typing import Optional
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, status, Request, UploadFile, File
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -214,6 +214,71 @@ async def benchmark_query(
     if not where or not where.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='where parameter is required')
     return await Feedbacks.query_feedbacks_by_where(where=where.strip(), db=db)
+
+
+@router.post('/benchmark/ingest')
+async def benchmark_ingest(
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Accept a .tar.gz upload, extract JSONL files, and bulk-insert into the feedback table."""
+    import io
+    import json
+    import sys
+    import tarfile
+    import uuid
+    import magic
+    from pathlib import Path
+    from open_webui.env import DATA_DIR
+
+    data = await file.read()
+
+    mime = magic.from_buffer(data, mime=True)
+    if mime not in ('application/gzip', 'application/x-gzip', 'application/x-tar'):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'Expected a .tar.gz archive, got {mime}',
+        )
+
+    job_id = str(uuid.uuid4())
+    extract_dir = Path(DATA_DIR) / 'benchmark_imports' / job_id
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
+            if sys.version_info >= (3, 12):
+                tf.extractall(path=extract_dir, filter='data')
+            else:
+                for member in tf.getmembers():
+                    mp = Path(member.name)
+                    if mp.is_absolute() or '..' in mp.parts:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f'Archive contains unsafe path: {member.name}',
+                        )
+                tf.extractall(path=extract_dir)
+    except tarfile.TarError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f'Invalid archive: {exc}')
+
+    total_inserted = 0
+    files_processed = 0
+
+    for jsonl_path in sorted(extract_dir.rglob('*.jsonl')):
+        records = []
+        with open(jsonl_path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        records.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+        if records:
+            total_inserted += await Feedbacks.bulk_insert_feedbacks(records=records, db=db)
+            files_processed += 1
+
+    return {'job_id': job_id, 'files': files_processed, 'inserted': total_inserted}
 
 
 @router.get('/leaderboard', response_model=LeaderboardResponse)
