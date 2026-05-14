@@ -78,6 +78,7 @@ from open_webui.socket.main import (
 from open_webui.routers import (
     analytics,
     audio,
+    exports,
     images,
     ollama,
     openai,
@@ -791,6 +792,24 @@ if ENABLE_OTEL:
 
 ########################################
 #
+# SENTRY
+#
+########################################
+
+_sentry_dsn = os.environ.get('SENTRY_DSN')
+if _sentry_dsn:
+    import sentry_sdk
+    from sentry_sdk.integrations.fastapi import FastApiIntegration
+    from sentry_sdk.integrations.starlette import StarletteIntegration
+
+    sentry_sdk.init(
+        dsn=_sentry_dsn,
+        integrations=[StarletteIntegration(), FastApiIntegration()],
+    )
+
+
+########################################
+#
 # OLLAMA
 #
 ########################################
@@ -1439,6 +1458,7 @@ app.include_router(functions.router, prefix='/api/v1/functions', tags=['function
 app.include_router(evaluations.router, prefix='/api/v1/evaluations', tags=['evaluations'])
 if ENABLE_ADMIN_ANALYTICS:
     app.include_router(analytics.router, prefix='/api/v1/analytics', tags=['analytics'])
+app.include_router(exports.router, prefix='/api/v1/exports', tags=['exports'])
 app.include_router(utils.router, prefix='/api/v1/utils', tags=['utils'])
 app.include_router(terminals.router, prefix='/api/v1/terminals', tags=['terminals'])
 app.include_router(automations.router, prefix='/api/v1/automations', tags=['automations'])
