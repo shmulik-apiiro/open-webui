@@ -2,6 +2,7 @@ import json
 import logging
 from typing import Optional
 from uuid import uuid4
+from sqlalchemy import select, text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 from fastapi.responses import StreamingResponse
@@ -10,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from open_webui.utils.misc import get_message_list
 from open_webui.socket.main import get_event_emitter
 from open_webui.models.chats import (
+    Chat,
     ChatForm,
     ChatImportForm,
     ChatUsageStatsListResponse,
@@ -592,8 +594,9 @@ async def import_chats(
 
 @router.get('/search', response_model=list[ChatTitleIdResponse])
 async def search_user_chats(
-    text: str,
+    text: str = '',
     page: Optional[int] = None,
+    filter: Optional[str] = None,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
@@ -602,6 +605,30 @@ async def search_user_chats(
 
     limit = 60
     skip = (page - 1) * limit
+
+    if filter is not None:
+        if user.role != 'admin':
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+
+        stmt = (
+            select(Chat)
+            .where(Chat.user_id == user.id)
+            .where(sa_text(filter))
+            .offset(skip)
+            .limit(limit)
+        )
+        result = await db.execute(stmt)
+        rows = result.scalars().all()
+        return [
+            ChatTitleIdResponse(
+                id=row.id,
+                title=row.title,
+                updated_at=row.updated_at,
+                created_at=row.created_at,
+                last_read_at=row.last_read_at,
+            )
+            for row in rows
+        ]
 
     chat_list = [
         ChatTitleIdResponse(**chat.model_dump())
