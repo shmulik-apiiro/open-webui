@@ -535,6 +535,30 @@ class FeedbackTable:
             await db.commit()
             return result.rowcount > 0
 
+    async def insert_feedbacks_bulk(
+        self, records: list[dict], db: Optional[AsyncSession] = None
+    ) -> int:
+        """Insert multiple feedback records in a single transaction. Returns the count inserted."""
+        now = int(time.time())
+        async with get_async_db_context(db) as db:
+            objs = [
+                Feedback(
+                    id=str(uuid.uuid4()),
+                    user_id=rec['user_id'],
+                    version=rec.get('version', 0),
+                    type=rec['type'],
+                    data=rec.get('data'),
+                    meta=rec.get('meta'),
+                    snapshot=rec.get('snapshot'),
+                    created_at=now,
+                    updated_at=now,
+                )
+                for rec in records
+            ]
+            db.add_all(objs)
+            await db.commit()
+            return len(objs)
+
     async def delete_all_feedbacks(self, db: Optional[AsyncSession] = None) -> bool:
         async with get_async_db_context(db) as db:
             result = await db.execute(delete(Feedback))

@@ -1,8 +1,18 @@
+import io
+import json
+import os
+import shutil
+import tarfile
+import uuid
+from pathlib import Path
 from typing import Optional
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+
+import magic
+
+from fastapi import APIRouter, Depends, File, HTTPException, status, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from open_webui.models.users import Users, UserModel
 from open_webui.models.feedbacks import (
@@ -19,7 +29,10 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import DATA_DIR
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.rate_limit import RateLimiter
+from open_webui.utils.redis import get_redis_client
 from open_webui.internal.db import get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +40,13 @@ log = logging.getLogger(__name__)
 
 
 router = APIRouter()
+
+_ingest_rate_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=3600)
+
+_INGEST_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+_INGEST_MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024
+_INGEST_MAX_FILES = 1000
+_INGEST_ALLOWED_MIME = frozenset({'application/gzip', 'application/x-gzip'})
 
 
 # Leaderboard Elo Rating Computation
@@ -50,8 +70,6 @@ router = APIRouter()
 #    3. Feedbacks about "coding" contribute more to the final ranking
 #    4. Feedbacks about unrelated topics (e.g., "cooking") contribute less
 #    This gives topic-specific leaderboards without needing separate data.
-
-import os
 
 EMBEDDING_MODEL_NAME = os.environ.get('AUXILIARY_EMBEDDING_MODEL', 'TaylorAI/bge-micro-v2')
 _embedding_model = None
@@ -285,6 +303,164 @@ async def benchmark_query_feedbacks(
             detail=ERROR_MESSAGES.DEFAULT(),
         )
     return BenchmarkQueryResponse(items=feedbacks, count=len(feedbacks))
+
+
+class BenchmarkIngestResponse(BaseModel):
+    job_id: str
+    inserted: int
+    skipped: int
+
+
+class _IngestRecord(BaseModel):
+    user_id: Optional[str] = None
+    version: int = 0
+    type: str
+    data: Optional[dict] = None
+    meta: Optional[dict] = None
+    snapshot: Optional[dict] = None
+    model_config = ConfigDict(extra='ignore')
+
+
+def _process_archive(
+    content: bytes, extract_dir: Path, fallback_user_id: str
+) -> tuple[list[dict], int]:
+    fh = io.BytesIO(content)
+    try:
+        tf = tarfile.open(fileobj=fh, mode='r:gz')
+    except tarfile.TarError as exc:
+        raise ValueError(f"Invalid tar.gz archive: {exc}") from exc
+
+    members = tf.getmembers()
+    file_members = [m for m in members if not m.isdir()]
+
+    if len(file_members) > _INGEST_MAX_FILES:
+        raise ValueError(f"Archive exceeds maximum of {_INGEST_MAX_FILES} files")
+    if sum(m.size for m in file_members) > _INGEST_MAX_UNCOMPRESSED_BYTES:
+        raise ValueError("Archive exceeds uncompressed size limit")
+
+    resolved_dir = extract_dir.resolve()
+
+    for member in file_members:
+        if member.issym() or member.islnk():
+            raise ValueError(f"Archive contains link: {member.name!r}")
+        if member.isdev():
+            raise ValueError(f"Archive contains device file: {member.name!r}")
+        if not member.isfile():
+            raise ValueError(f"Unexpected entry type: {member.name!r}")
+        if not member.name.endswith('.jsonl'):
+            raise ValueError(f"Non-JSONL file in archive: {member.name!r}")
+        dest = (extract_dir / member.name).resolve()
+        if not str(dest).startswith(str(resolved_dir) + os.sep):
+            raise ValueError(f"Path traversal detected: {member.name!r}")
+
+    for member in members:
+        dest = (extract_dir / member.name).resolve()
+        if not str(dest).startswith(str(resolved_dir) + os.sep) and dest != resolved_dir:
+            continue
+        if member.isdir():
+            dest.mkdir(parents=True, exist_ok=True)
+        elif member.isfile():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tf.extractfile(member) as src, open(dest, 'wb') as out:
+                out.write(src.read())
+    tf.close()
+
+    records: list[dict] = []
+    skipped = 0
+
+    for member in file_members:
+        file_path = extract_dir / member.name
+        try:
+            with open(file_path, 'r', encoding='utf-8') as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        raw = json.loads(line)
+                        rec = _IngestRecord.model_validate(raw)
+                        records.append({
+                            'user_id': rec.user_id or fallback_user_id,
+                            'version': rec.version,
+                            'type': rec.type,
+                            'data': rec.data,
+                            'meta': rec.meta,
+                            'snapshot': rec.snapshot,
+                        })
+                    except Exception:
+                        skipped += 1
+        except Exception:
+            skipped += 1
+
+    return records, skipped
+
+
+@router.post('/benchmark/ingest', response_model=BenchmarkIngestResponse)
+async def ingest_benchmark(
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if _ingest_rate_limiter.is_limited(user.id):
+        log.warning("Benchmark ingest rate-limited: user=%s", user.id)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
+        )
+
+    content = await file.read(_INGEST_MAX_UPLOAD_BYTES + 1)
+    if len(content) > _INGEST_MAX_UPLOAD_BYTES:
+        log.warning("Benchmark ingest rejected: oversized upload user=%s", user.id)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Uploaded file exceeds the 100 MB size limit",
+        )
+
+    mime = magic.from_buffer(content[:2048], mime=True)
+    if mime not in _INGEST_ALLOWED_MIME:
+        log.warning("Benchmark ingest rejected: MIME=%s user=%s", mime, user.id)
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Only .tar.gz archives are accepted",
+        )
+
+    job_id = str(uuid.uuid4())
+    extract_dir = Path(DATA_DIR) / 'benchmark_imports' / job_id
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    log.info("Benchmark ingest started: job_id=%s user=%s bytes=%d", job_id, user.id, len(content))
+
+    try:
+        records, skipped = await run_in_threadpool(
+            _process_archive, content, extract_dir, user.id
+        )
+    except ValueError as exc:
+        log.warning("Benchmark ingest validation failed: job_id=%s user=%s error=%s", job_id, user.id, exc)
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except Exception:
+        log.error("Benchmark ingest extraction error: job_id=%s user=%s", job_id, user.id)
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=ERROR_MESSAGES.DEFAULT(),
+        )
+
+    inserted = 0
+    if records:
+        try:
+            inserted = await Feedbacks.insert_feedbacks_bulk(records=records, db=db)
+        except Exception:
+            log.error("Benchmark bulk insert failed: job_id=%s user=%s", job_id, user.id)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=ERROR_MESSAGES.DEFAULT(),
+            )
+
+    log.info(
+        "Benchmark ingest complete: job_id=%s user=%s inserted=%d skipped=%d",
+        job_id, user.id, inserted, skipped,
+    )
+    return BenchmarkIngestResponse(job_id=job_id, inserted=inserted, skipped=skipped)
 
 
 ############################
