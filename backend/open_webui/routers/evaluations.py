@@ -251,6 +251,42 @@ async def get_model_history(
     return ModelHistoryResponse(model_id=model_id, history=history)
 
 
+class BenchmarkQueryResponse(BaseModel):
+    items: list[FeedbackModel]
+    count: int
+
+
+@router.get('/benchmark/query', response_model=BenchmarkQueryResponse)
+async def benchmark_query_feedbacks(
+    where: str,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    Query feedback records with a validated filter expression.
+
+    The ``where`` parameter accepts simple AND-joined conditions of the form
+    ``column op value``.  Permitted columns: ``id``, ``user_id``, ``version``,
+    ``type``, ``created_at``, ``updated_at``, ``model_id``, ``rating``.
+    Permitted operators: ``=``, ``!=``, ``<>``, ``>``, ``<``, ``>=``, ``<=``,
+    ``LIKE``.  String values must be single-quoted; numeric values unquoted.
+
+    Example: ``model_id = 'gpt-4' AND rating > 3``
+    """
+    try:
+        feedbacks = await Feedbacks.query_feedbacks_by_where(where=where, db=db)
+    except ValueError as exc:
+        log.warning("Rejected invalid benchmark query from admin %s", user.id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except Exception as exc:
+        log.error("Benchmark query error for admin %s: %s", user.id, type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=ERROR_MESSAGES.DEFAULT(),
+        )
+    return BenchmarkQueryResponse(items=feedbacks, count=len(feedbacks))
+
+
 ############################
 # GetConfig
 ############################

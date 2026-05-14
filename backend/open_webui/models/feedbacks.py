@@ -1,17 +1,95 @@
+import json
 import logging
+import re
 import time
 import uuid
 from typing import Optional
 
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession
-from open_webui.internal.db import Base, JSONField, get_async_db_context
+from open_webui.internal.db import Base, JSONField, get_async_db_context, ASYNC_SQLALCHEMY_DATABASE_URL
 from open_webui.models.users import User, UserModel
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, Column, Text, JSON, Boolean
 
 log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Safe WHERE-expression parser for benchmark/query
+# ---------------------------------------------------------------------------
+
+_DIRECT_COLS: dict[str, str] = {
+    "id": "id",
+    "user_id": "user_id",
+    "version": "version",
+    "type": "type",
+    "created_at": "created_at",
+    "updated_at": "updated_at",
+}
+
+_JSON_COLS_SQLITE: dict[str, str] = {
+    "model_id": "json_extract(data, '$.model_id')",
+    "rating": "json_extract(data, '$.rating')",
+}
+
+_JSON_COLS_PG: dict[str, str] = {
+    "model_id": "data->>'model_id'",
+    "rating": "data->>'rating'",
+}
+
+_ALLOWED_OPS: frozenset[str] = frozenset({"=", "!=", "<>", ">", "<", ">=", "<=", "LIKE"})
+
+_CONDITION_RE = re.compile(
+    r"^\s*(\w+)\s*(=|!=|<>|>=|<=|>|<|LIKE)\s*(?:'([^']*)'|(-?\d+(?:\.\d+)?))\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_where_expression(where: str, is_sqlite: bool) -> tuple[str, dict]:
+    """
+    Parse a simple AND-joined WHERE expression into a safe parameterized SQL fragment.
+
+    Validates each condition against allowlisted columns and operators; all
+    user-supplied values are returned as bound parameters rather than being
+    interpolated into the SQL string.
+
+    Raises ValueError for any invalid, unrecognized, or disallowed input.
+    """
+    allowed_cols = {**_DIRECT_COLS, **(_JSON_COLS_SQLITE if is_sqlite else _JSON_COLS_PG)}
+
+    parts = re.split(r'\bAND\b', where, flags=re.IGNORECASE)
+    if not parts or not any(p.strip() for p in parts):
+        raise ValueError("Empty WHERE expression")
+
+    sql_parts: list[str] = []
+    params: dict = {}
+
+    for i, part in enumerate(parts):
+        part = part.strip()
+        m = _CONDITION_RE.match(part)
+        if not m:
+            raise ValueError(f"Invalid filter condition: {part!r}")
+
+        col_name, op, str_val, num_val = m.groups()
+        col_lower = col_name.lower()
+        op_upper = op.upper()
+
+        if col_lower not in allowed_cols:
+            raise ValueError(f"Column {col_name!r} is not permitted")
+
+        param_key = f"p{i}"
+        if str_val is not None:
+            params[param_key] = str_val
+        else:
+            try:
+                params[param_key] = int(num_val)
+            except ValueError:
+                params[param_key] = float(num_val)
+
+        sql_parts.append(f"{allowed_cols[col_lower]} {op_upper} :{param_key}")
+
+    return " AND ".join(sql_parts), params
 
 
 ####################
@@ -462,6 +540,31 @@ class FeedbackTable:
             result = await db.execute(delete(Feedback))
             await db.commit()
             return result.rowcount > 0
+
+    async def query_feedbacks_by_where(
+        self, where: str, db: Optional[AsyncSession] = None
+    ) -> list[FeedbackModel]:
+        is_sqlite = 'sqlite' in ASYNC_SQLALCHEMY_DATABASE_URL
+        where_sql, params = _parse_where_expression(where, is_sqlite)
+
+        async with get_async_db_context(db) as db:
+            sql = sa_text(
+                "SELECT id, user_id, version, type, data, meta, snapshot,"
+                f" created_at, updated_at FROM feedback WHERE {where_sql}"
+            )
+            result = await db.execute(sql, params)
+            rows = result.mappings().all()
+            feedbacks = []
+            for row in rows:
+                d = dict(row)
+                for field in ('data', 'meta', 'snapshot'):
+                    if isinstance(d.get(field), str):
+                        try:
+                            d[field] = json.loads(d[field])
+                        except (ValueError, TypeError):
+                            d[field] = None
+                feedbacks.append(FeedbackModel(**d))
+            return feedbacks
 
 
 Feedbacks = FeedbackTable()
