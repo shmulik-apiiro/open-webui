@@ -469,5 +469,27 @@ class FeedbackTable:
             rows = result.mappings().all()
             return [FeedbackModel(**dict(row)) for row in rows]
 
+    async def bulk_insert_feedbacks(
+        self, records: list[dict], db: Optional[AsyncSession] = None
+    ) -> int:
+        """Insert multiple feedback records from raw dicts. Returns count of inserted rows."""
+        now = int(time.time())
+        inserted = 0
+        async with get_async_db_context(db) as db:
+            for record in records:
+                record.setdefault('id', str(uuid.uuid4()))
+                record.setdefault('user_id', '')
+                record.setdefault('version', 0)
+                record.setdefault('type', 'rating')
+                record.setdefault('created_at', now)
+                record.setdefault('updated_at', now)
+                try:
+                    db.add(Feedback(**record))
+                    inserted += 1
+                except Exception as e:
+                    log.warning(f'Skipping record {record.get("id")}: {e}')
+            await db.commit()
+        return inserted
+
 
 Feedbacks = FeedbackTable()

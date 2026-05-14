@@ -1,6 +1,11 @@
 from typing import Optional
+import json
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+import os
+import tarfile
+import tempfile
+import uuid
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -301,6 +306,80 @@ async def query_benchmark_feedbacks(
     if not where or not where.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='where parameter is required')
     return await Feedbacks.query_feedbacks_by_where(where=where, db=db)
+
+
+class BenchmarkIngestResponse(BaseModel):
+    job_id: str
+    files_processed: int
+    records_inserted: int
+
+
+_BENCHMARK_IMPORTS_BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'benchmark_imports')
+_ALLOWED_MIME_TYPES = {'application/gzip', 'application/x-gzip', 'application/x-tar'}
+
+
+@router.post('/benchmark/ingest', response_model=BenchmarkIngestResponse)
+async def ingest_benchmark_archive(
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Accept a .tar.gz upload, extract JSONL files, and bulk-insert into the feedback table."""
+    import magic
+
+    job_id = str(uuid.uuid4())
+    job_dir = os.path.join(_BENCHMARK_IMPORTS_BASE, job_id)
+    os.makedirs(job_dir, exist_ok=True)
+
+    raw = await file.read()
+
+    mime = magic.from_buffer(raw, mime=True)
+    if mime not in _ALLOWED_MIME_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f'Expected a gzip-compressed tar archive, got {mime}',
+        )
+
+    with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False) as tmp:
+        tmp.write(raw)
+        tmp_path = tmp.name
+
+    try:
+        with tarfile.open(tmp_path, 'r:gz') as tf:
+            tf.extractall(path=job_dir)
+    except tarfile.TarError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f'Failed to extract archive: {exc}')
+    finally:
+        os.unlink(tmp_path)
+
+    files_processed = 0
+    total_inserted = 0
+
+    for root, _, filenames in os.walk(job_dir):
+        for fname in filenames:
+            if not fname.endswith('.jsonl'):
+                continue
+            fpath = os.path.join(root, fname)
+            records = []
+            with open(fpath, 'r', encoding='utf-8') as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        records.append(json.loads(line))
+                    except json.JSONDecodeError as exc:
+                        log.warning(f'Skipping malformed JSONL line in {fpath}: {exc}')
+            if records:
+                inserted = await Feedbacks.bulk_insert_feedbacks(records=records, db=db)
+                total_inserted += inserted
+            files_processed += 1
+
+    return BenchmarkIngestResponse(
+        job_id=job_id,
+        files_processed=files_processed,
+        records_inserted=total_inserted,
+    )
 
 
 @router.get('/feedbacks/models', response_model=list[str])
