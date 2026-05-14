@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 import uuid
 from typing import Optional
@@ -137,6 +138,46 @@ class ModelHistoryEntry(BaseModel):
 class ModelHistoryResponse(BaseModel):
     model_id: str
     history: list[ModelHistoryEntry]
+
+
+_ALLOWED_COLUMNS: dict[str, object] = {
+    'id': Feedback.id,
+    'user_id': Feedback.user_id,
+    'version': Feedback.version,
+    'type': Feedback.type,
+    'created_at': Feedback.created_at,
+    'updated_at': Feedback.updated_at,
+    'model_id': Feedback.data['model_id'].as_string(),
+    'rating': Feedback.data['rating'].as_string(),
+    'reason': Feedback.data['reason'].as_string(),
+    'comment': Feedback.data['comment'].as_string(),
+}
+
+_ALLOWED_OPERATORS: frozenset[str] = frozenset({'=', '!=', '<>', '>', '>=', '<', '<=', 'LIKE', 'ILIKE'})
+
+_CONDITION_RE = re.compile(
+    r"^([a-zA-Z_][a-zA-Z0-9_]*)\s+(!=|<>|>=|<=|>|<|=|LIKE|ILIKE)\s*('[^']*'|\d+(?:\.\d+)?)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_where_clause(where: str) -> list[tuple[str, str, object]]:
+    parsed = []
+    for raw in re.split(r'\s+AND\s+', where.strip(), flags=re.IGNORECASE):
+        cond = raw.strip()
+        if not cond:
+            continue
+        m = _CONDITION_RE.match(cond)
+        if not m:
+            raise ValueError(f"Invalid condition syntax: {cond!r}")
+        col, op, raw_val = m.group(1), m.group(2).upper(), m.group(3)
+        if col not in _ALLOWED_COLUMNS:
+            raise ValueError(f"Column not permitted: {col!r}")
+        if op not in _ALLOWED_OPERATORS:
+            raise ValueError(f"Operator not permitted: {op!r}")
+        val: object = raw_val[1:-1] if raw_val.startswith("'") else (float(raw_val) if '.' in raw_val else int(raw_val))
+        parsed.append((col, op, val))
+    return parsed
 
 
 class FeedbackTable:
@@ -456,6 +497,42 @@ class FeedbackTable:
             result = await db.execute(delete(Feedback).filter_by(user_id=user_id))
             await db.commit()
             return result.rowcount > 0
+
+    async def query_feedbacks(
+        self,
+        where: str,
+        limit: int = 100,
+        db: Optional[AsyncSession] = None,
+    ) -> list[FeedbackModel]:
+        conditions = _parse_where_clause(where)
+        if not conditions:
+            return []
+
+        filter_exprs = []
+        for col, op, val in conditions:
+            col_expr = _ALLOWED_COLUMNS[col]
+            if op == '=':
+                filter_exprs.append(col_expr == val)
+            elif op in ('!=', '<>'):
+                filter_exprs.append(col_expr != val)
+            elif op == '>':
+                filter_exprs.append(col_expr > val)
+            elif op == '>=':
+                filter_exprs.append(col_expr >= val)
+            elif op == '<':
+                filter_exprs.append(col_expr < val)
+            elif op == '<=':
+                filter_exprs.append(col_expr <= val)
+            elif op == 'LIKE':
+                filter_exprs.append(col_expr.like(val))
+            elif op == 'ILIKE':
+                filter_exprs.append(col_expr.ilike(val))
+
+        stmt = select(Feedback).where(*filter_exprs).limit(min(limit, 1000))
+
+        async with get_async_db_context(db) as db:
+            result = await db.execute(stmt)
+            return [FeedbackModel.model_validate(fb) for fb in result.scalars().all()]
 
     async def delete_all_feedbacks(self, db: Optional[AsyncSession] = None) -> bool:
         async with get_async_db_context(db) as db:

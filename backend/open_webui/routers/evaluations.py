@@ -239,6 +239,28 @@ async def get_leaderboard(
     return LeaderboardResponse(entries=entries)
 
 
+@router.get('/benchmark/query', response_model=list[FeedbackModel])
+async def query_feedback_benchmark(
+    where: str,
+    limit: int = 100,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Query feedback records using a structured filter expression.
+
+    Supported columns: id, user_id, version, type, created_at, updated_at,
+    model_id, rating, reason, comment.
+    Supported operators: =, !=, <>, >, >=, <, <=, LIKE, ILIKE.
+    Conditions are combined with AND.
+    Example: model_id = 'gpt-4' AND rating > 3
+    """
+    try:
+        return await Feedbacks.query_feedbacks(where=where, limit=limit, db=db)
+    except ValueError as e:
+        log.warning('Invalid benchmark query from admin %s: %s', user.id, str(e))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
 @router.get('/leaderboard/{model_id}/history', response_model=ModelHistoryResponse)
 async def get_model_history(
     model_id: str,
