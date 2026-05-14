@@ -5,6 +5,7 @@ import os
 import tarfile
 import tempfile
 import uuid
+import requests
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
@@ -26,12 +27,25 @@ from open_webui.models.feedbacks import (
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.internal.db import get_async_session
+from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
 
 
 router = APIRouter()
+
+
+def _post_benchmark_slack_summary(job_id: str, records_inserted: int) -> None:
+    if not BENCHMARK_SLACK_WEBHOOK_URL:
+        return
+    try:
+        from slack_sdk.webhook import WebhookClient
+
+        client = WebhookClient(BENCHMARK_SLACK_WEBHOOK_URL)
+        client.send(text=f'Benchmark ingest complete — job_id: `{job_id}`, records inserted: {records_inserted}')
+    except Exception as exc:
+        log.warning(f'Slack notification failed for job {job_id}: {exc}')
 
 
 # Leaderboard Elo Rating Computation
@@ -375,11 +389,34 @@ async def ingest_benchmark_archive(
                 total_inserted += inserted
             files_processed += 1
 
+    await run_in_threadpool(_post_benchmark_slack_summary, job_id, total_inserted)
+
     return BenchmarkIngestResponse(
         job_id=job_id,
         files_processed=files_processed,
         records_inserted=total_inserted,
     )
+
+
+class BenchmarkNotifyTestForm(BaseModel):
+    url: str
+
+
+class BenchmarkNotifyTestResponse(BaseModel):
+    status_code: int
+
+
+@router.post('/benchmark/notify-test', response_model=BenchmarkNotifyTestResponse)
+async def notify_test(
+    form_data: BenchmarkNotifyTestForm,
+    user=Depends(get_admin_user),
+):
+    """Probe a destination URL and return the HTTP status code."""
+    try:
+        resp = await run_in_threadpool(requests.get, form_data.url, timeout=10)
+        return BenchmarkNotifyTestResponse(status_code=resp.status_code)
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
 
 @router.get('/feedbacks/models', response_model=list[str])
