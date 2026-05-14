@@ -204,6 +204,18 @@ class LeaderboardResponse(BaseModel):
     entries: list[LeaderboardEntry]
 
 
+@router.get('/benchmark/query', response_model=list[FeedbackModel])
+async def benchmark_query(
+    where: str,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Execute a free-text WHERE filter against the feedback table."""
+    if not where or not where.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='where parameter is required')
+    return await Feedbacks.query_feedbacks_by_where(where=where.strip(), db=db)
+
+
 @router.get('/leaderboard', response_model=LeaderboardResponse)
 async def get_leaderboard(
     query: Optional[str] = None,

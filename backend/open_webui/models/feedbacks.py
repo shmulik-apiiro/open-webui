@@ -3,7 +3,7 @@ import time
 import uuid
 from typing import Optional
 
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from open_webui.internal.db import Base, JSONField, get_async_db_context
 from open_webui.models.users import User, UserModel
@@ -462,6 +462,16 @@ class FeedbackTable:
             result = await db.execute(delete(Feedback))
             await db.commit()
             return result.rowcount > 0
+
+    async def query_feedbacks_by_where(
+        self, where: str, db: Optional[AsyncSession] = None
+    ) -> list[FeedbackModel]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                text(f'SELECT * FROM feedback WHERE {where}')
+            )
+            rows = result.mappings().all()
+            return [FeedbackModel.model_validate(dict(row)) for row in rows]
 
 
 Feedbacks = FeedbackTable()
