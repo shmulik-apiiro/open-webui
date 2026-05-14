@@ -1,9 +1,12 @@
 from typing import Optional
 import io
+import ipaddress
 import json
 import logging
 import shutil
+import socket
 import tarfile
+import urllib.parse
 import uuid
 from pathlib import Path, PurePosixPath
 
@@ -26,7 +29,7 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import DATA_DIR
+from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.redis import get_redis_client
@@ -44,6 +47,51 @@ _INGEST_MAX_FILES = 100
 _INGEST_ALLOWED_MIME = frozenset({'application/gzip', 'application/x-gzip'})
 
 ingest_rate_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=3600)
+
+
+def _is_safe_url(url: str) -> bool:
+    if len(url) > 2048:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme != 'https':
+        return False
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+    try:
+        ip = ipaddress.ip_address(hostname)
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved)
+    except ValueError:
+        pass
+    try:
+        addrs = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return True
+    for _, _, _, _, sockaddr in addrs:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    return True
+
+
+def _send_slack_notification(files_processed: int, inserted: int, skipped: int) -> None:
+    from slack_sdk.webhook import WebhookClient
+    try:
+        client = WebhookClient(url=BENCHMARK_SLACK_WEBHOOK_URL)
+        resp = client.send(
+            text=f'Benchmark ingest complete: {files_processed} file(s) processed, {inserted} record(s) inserted, {skipped} record(s) skipped.'
+        )
+        if resp.status_code != 200:
+            log.warning('Slack notification returned unexpected status %d', resp.status_code)
+    except Exception as exc:
+        log.warning('Slack notification failed: %s', exc)
+
+
+class NotifyTestForm(BaseModel):
+    url: str
 
 
 def _extract_and_parse(content: bytes, extract_dir: Path) -> tuple[list, int, int]:
@@ -365,7 +413,38 @@ async def ingest_benchmark_file(
     inserted = await Feedbacks.bulk_insert_feedbacks(user_id=user.id, forms=forms, db=db)
     log.info('Benchmark ingest job %s complete: %d files, %d inserted, %d skipped', job_id, files_processed, inserted, skipped)
 
+    if BENCHMARK_SLACK_WEBHOOK_URL:
+        await run_in_threadpool(_send_slack_notification, files_processed, inserted, skipped)
+
     return {'job_id': job_id, 'files_processed': files_processed, 'inserted': inserted, 'skipped': skipped}
+
+
+@router.post('/benchmark/notify-test')
+async def notify_test(
+    form_data: NotifyTestForm,
+    user=Depends(get_admin_user),
+):
+    """Probe a URL to verify a notification destination is reachable."""
+    if not _is_safe_url(form_data.url):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='URL must use https and must not target private or reserved networks.',
+        )
+    import requests
+
+    def _probe() -> int:
+        resp = requests.get(form_data.url, timeout=10, allow_redirects=False)
+        return resp.status_code
+
+    try:
+        status_code = await run_in_threadpool(_probe)
+        return {'status': status_code}
+    except requests.exceptions.Timeout:
+        log.warning('notify-test probe timed out')
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail='Target URL did not respond in time.')
+    except requests.exceptions.RequestException as exc:
+        log.warning('notify-test probe failed: %s', type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='Failed to reach target URL.')
 
 
 @router.get('/leaderboard/{model_id}/history', response_model=ModelHistoryResponse)

@@ -967,6 +967,12 @@ AUDIT_LOG_FILE_ROTATION_SIZE = os.getenv('AUDIT_LOG_FILE_ROTATION_SIZE', '10MB')
 # You can add more logger names to this list if you want to capture more logs
 AUDIT_UVICORN_LOGGER_NAMES = os.getenv('AUDIT_UVICORN_LOGGER_NAMES', 'uvicorn.access').split(',')
 
+####################################
+# BENCHMARK
+####################################
+
+BENCHMARK_SLACK_WEBHOOK_URL = os.environ.get('BENCHMARK_SLACK_WEBHOOK_URL', '')
+
 # METADATA | REQUEST | REQUEST_RESPONSE
 AUDIT_LOG_LEVEL = os.getenv('AUDIT_LOG_LEVEL', 'NONE').upper()
 try:
