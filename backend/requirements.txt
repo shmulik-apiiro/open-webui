@@ -146,6 +146,9 @@ pytest-docker~=3.2.5
 ## LDAP
 ldap3==2.9.1
 
+## Benchmark notifications
+slack-sdk==3.31.0
+
 ## Trace
 opentelemetry-api==1.40.0
 opentelemetry-sdk==1.40.0

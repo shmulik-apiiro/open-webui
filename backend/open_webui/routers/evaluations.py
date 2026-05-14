@@ -1,14 +1,19 @@
 import io
+import ipaddress
 import json
 import os
 import shutil
+import socket
 import tarfile
 import uuid
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 import logging
 
 import magic
+import requests as _http_requests
+from slack_sdk.webhook import WebhookClient
 
 from fastapi import APIRouter, Depends, File, HTTPException, status, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -29,7 +34,7 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import DATA_DIR
+from open_webui.env import DATA_DIR, BENCHMARK_SLACK_WEBHOOK_URL
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.redis import get_redis_client
@@ -42,6 +47,54 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 _ingest_rate_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=3600)
+
+_NOTIFY_TEST_MAX_URL_LEN = 2048
+
+
+def _is_safe_https_url(url: str) -> bool:
+    """Return True only for https URLs that do not resolve to private/loopback/reserved addresses."""
+    if len(url) > _NOTIFY_TEST_MAX_URL_LEN:
+        return False
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme != 'https':
+        return False
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+    try:
+        addr = ipaddress.ip_address(hostname)
+        return not (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast)
+    except ValueError:
+        pass
+    try:
+        for info in socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP):
+            addr = ipaddress.ip_address(info[4][0])
+            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _send_slack_notification(job_id: str, record_count: int) -> None:
+    webhook_url = BENCHMARK_SLACK_WEBHOOK_URL
+    if not webhook_url:
+        return
+    try:
+        client = WebhookClient(webhook_url)
+        response = client.send(text=f"Benchmark ingest complete: {record_count} records inserted.")
+        if response.status_code != 200:
+            log.error("Slack notification failed: status=%d", response.status_code)
+    except Exception as exc:
+        log.error("Slack notification error: %s", type(exc).__name__)
+
+
+def _probe_url(url: str) -> int:
+    resp = _http_requests.get(url, timeout=10, allow_redirects=True)
+    return resp.status_code
 
 _INGEST_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 _INGEST_MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024
@@ -460,7 +513,37 @@ async def ingest_benchmark(
         "Benchmark ingest complete: job_id=%s user=%s inserted=%d skipped=%d",
         job_id, user.id, inserted, skipped,
     )
+    await run_in_threadpool(_send_slack_notification, job_id, inserted)
     return BenchmarkIngestResponse(job_id=job_id, inserted=inserted, skipped=skipped)
+
+
+class BenchmarkNotifyTestForm(BaseModel):
+    target_url: str
+
+
+class BenchmarkNotifyTestResponse(BaseModel):
+    status_code: int
+
+
+@router.post('/benchmark/notify-test', response_model=BenchmarkNotifyTestResponse)
+async def benchmark_notify_test(
+    form_data: BenchmarkNotifyTestForm,
+    user=Depends(get_admin_user),
+):
+    if not _is_safe_https_url(form_data.target_url):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="target_url must be a valid https URL that does not target a private or reserved address",
+        )
+    try:
+        status_code = await run_in_threadpool(_probe_url, form_data.target_url)
+    except Exception as exc:
+        log.error("notify-test probe failed for admin %s: %s", user.id, type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to reach target URL",
+        )
+    return BenchmarkNotifyTestResponse(status_code=status_code)
 
 
 ############################
