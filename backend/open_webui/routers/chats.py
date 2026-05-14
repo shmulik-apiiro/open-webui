@@ -1,7 +1,9 @@
 import json
 import logging
+import re
 from typing import Optional
 from uuid import uuid4
+from sqlalchemy import select, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 from fastapi.responses import StreamingResponse
@@ -10,6 +12,8 @@ from fastapi.responses import StreamingResponse
 from open_webui.utils.misc import get_message_list
 from open_webui.socket.main import get_event_emitter
 from open_webui.models.chats import (
+    Chat,
+    ChatModel,
     ChatForm,
     ChatImportForm,
     ChatUsageStatsListResponse,
@@ -41,6 +45,161 @@ from open_webui.utils.access_control import has_permission, filter_allowed_acces
 log = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+############################
+# Advanced-filter helpers (admin search)
+############################
+
+_FILTER_ALLOWED_COLUMNS = frozenset({
+    'id', 'user_id', 'title', 'created_at', 'updated_at',
+    'share_id', 'archived', 'pinned', 'folder_id', 'summary', 'last_read_at',
+})
+
+# Tokenizer: multi-word tokens first so they take precedence over their parts.
+_FILTER_TOKEN_RE = re.compile(
+    r'(?P<IS_NOT_NULL>\bIS\s+NOT\s+NULL\b)'
+    r'|(?P<IS_NULL>\bIS\s+NULL\b)'
+    r'|(?P<NOT_LIKE>\bNOT\s+LIKE\b)'
+    r'|(?P<AND>\bAND\b)'
+    r'|(?P<OR>\bOR\b)'
+    r'|(?P<ILIKE>\bILIKE\b)'
+    r'|(?P<LIKE>\bLIKE\b)'
+    r'|(?P<OP>!=|<>|>=|<=|>|<|=)'
+    r"|(?P<STRING>'[^']*')"
+    r'|(?P<NUMBER>-?\d+(?:\.\d+)?)'
+    r'|(?P<IDENT>[a-zA-Z_][a-zA-Z0-9_]*)'
+    r'|(?P<LPAREN>\()'
+    r'|(?P<RPAREN>\))'
+    r'|(?P<WS>\s+)',
+    re.IGNORECASE,
+)
+
+
+def _build_filter_clause(filter_str: str):
+    """
+    Parse *filter_str* into a SQLAlchemy WHERE clause.
+
+    Grammar (case-insensitive):
+        expr      = and_expr (OR and_expr)*
+        and_expr  = atom (AND atom)*
+        atom      = IDENT op value | IDENT IS [NOT] NULL | '(' expr ')'
+        op        = LIKE | ILIKE | NOT LIKE | = | != | <> | > | < | >= | <=
+        value     = 'string' | number
+
+    Only columns listed in _FILTER_ALLOWED_COLUMNS are accepted.
+    All values are passed as SQLAlchemy bound parameters — no raw SQL.
+    Raises ValueError on any invalid input.
+    """
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(filter_str):
+        m = _FILTER_TOKEN_RE.match(filter_str, pos)
+        if m is None:
+            raise ValueError(f"Invalid character at position {pos}: {filter_str[pos]!r}")
+        if m.lastgroup != 'WS':
+            tokens.append((m.lastgroup, m.group()))
+        pos = m.end()
+
+    if not tokens:
+        raise ValueError("Empty filter expression")
+
+    idx = [0]
+
+    def peek() -> Optional[tuple[str, str]]:
+        return tokens[idx[0]] if idx[0] < len(tokens) else None
+
+    def consume(ttype: Optional[str] = None) -> tuple[str, str]:
+        t = tokens[idx[0]]
+        if ttype and t[0] != ttype:
+            raise ValueError(f"Expected {ttype}, got {t[0]} ({t[1]!r})")
+        idx[0] += 1
+        return t
+
+    def parse_value():
+        t = peek()
+        if t is None:
+            raise ValueError("Expected value, got end of input")
+        if t[0] == 'STRING':
+            consume()
+            return t[1][1:-1]  # strip surrounding single quotes
+        if t[0] == 'NUMBER':
+            consume()
+            return float(t[1]) if '.' in t[1] else int(t[1])
+        raise ValueError(f"Expected string or number value, got {t[0]} ({t[1]!r})")
+
+    def parse_atom():
+        t = peek()
+        if t is None:
+            raise ValueError("Expected condition, got end of input")
+        if t[0] == 'LPAREN':
+            consume()
+            clause = parse_or_expr()
+            if peek() is None or peek()[0] != 'RPAREN':
+                raise ValueError("Missing closing parenthesis")
+            consume()
+            return clause
+        if t[0] != 'IDENT':
+            raise ValueError(f"Expected column name, got {t[0]} ({t[1]!r})")
+        col_name = t[1].lower()
+        if col_name not in _FILTER_ALLOWED_COLUMNS:
+            raise ValueError(f"Column not allowed: {t[1]!r}")
+        consume()
+        col = getattr(Chat, col_name)
+        op = peek()
+        if op is None:
+            raise ValueError("Expected operator, got end of input")
+        if op[0] == 'IS_NULL':
+            consume()
+            return col.is_(None)
+        if op[0] == 'IS_NOT_NULL':
+            consume()
+            return col.isnot(None)
+        if op[0] == 'LIKE':
+            consume()
+            return col.like(parse_value())
+        if op[0] == 'ILIKE':
+            consume()
+            return col.ilike(parse_value())
+        if op[0] == 'NOT_LIKE':
+            consume()
+            return col.notlike(parse_value())
+        if op[0] == 'OP':
+            sym, _ = op[1], consume()
+            val = parse_value()
+            if sym == '=':
+                return col == val
+            if sym in ('!=', '<>'):
+                return col != val
+            if sym == '>':
+                return col > val
+            if sym == '<':
+                return col < val
+            if sym == '>=':
+                return col >= val
+            if sym == '<=':
+                return col <= val
+        raise ValueError(f"Expected operator, got {op[0]} ({op[1]!r})")
+
+    def parse_and_expr():
+        left = parse_atom()
+        while peek() and peek()[0] == 'AND':
+            consume()
+            left = and_(left, parse_atom())
+        return left
+
+    def parse_or_expr():
+        left = parse_and_expr()
+        while peek() and peek()[0] == 'OR':
+            consume()
+            left = or_(left, parse_and_expr())
+        return left
+
+    clause = parse_or_expr()
+    if idx[0] != len(tokens):
+        raise ValueError(f"Unexpected token: {tokens[idx[0]][1]!r}")
+    return clause
+
 
 ############################
 # GetChatList
@@ -592,8 +751,9 @@ async def import_chats(
 
 @router.get('/search', response_model=list[ChatTitleIdResponse])
 async def search_user_chats(
-    text: str,
+    text: str = '',
     page: Optional[int] = None,
+    filter: Optional[str] = None,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
@@ -602,6 +762,31 @@ async def search_user_chats(
 
     limit = 60
     skip = (page - 1) * limit
+
+    if filter is not None:
+        if user.role != 'admin':
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+            )
+        try:
+            filter_clause = _build_filter_clause(filter)
+        except ValueError as e:
+            log.warning('Advanced search: invalid filter expression: %s', e)
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+        stmt = select(Chat).where(filter_clause).offset(skip).limit(limit)
+        result = await db.execute(stmt)
+        return [
+            ChatTitleIdResponse(
+                id=row.id,
+                title=row.title,
+                updated_at=row.updated_at,
+                created_at=row.created_at,
+                last_read_at=row.last_read_at,
+            )
+            for row in result.scalars()
+        ]
 
     chat_list = [
         ChatTitleIdResponse(**chat.model_dump())
