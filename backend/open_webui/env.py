@@ -962,6 +962,12 @@ AUDIT_LOGS_FILE_PATH = os.getenv('AUDIT_LOGS_FILE_PATH', f'{DATA_DIR}/audit.log'
 # Maximum size of a file before rotating into a new log file
 AUDIT_LOG_FILE_ROTATION_SIZE = os.getenv('AUDIT_LOG_FILE_ROTATION_SIZE', '10MB')
 
+####################################
+# Benchmark
+####################################
+
+BENCHMARK_SLACK_WEBHOOK_URL = os.getenv('BENCHMARK_SLACK_WEBHOOK_URL', '')
+
 # Comma separated list of logger names to use for audit logging
 # Default is "uvicorn.access" which is the access log for Uvicorn
 # You can add more logger names to this list if you want to capture more logs

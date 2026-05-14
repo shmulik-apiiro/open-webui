@@ -21,6 +21,7 @@ from open_webui.models.feedbacks import (
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.internal.db import get_async_session
+from open_webui.env import BENCHMARK_SLACK_WEBHOOK_URL
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -278,7 +279,38 @@ async def benchmark_ingest(
             total_inserted += await Feedbacks.bulk_insert_feedbacks(records=records, db=db)
             files_processed += 1
 
+    if BENCHMARK_SLACK_WEBHOOK_URL:
+        await run_in_threadpool(
+            _send_slack_notification,
+            BENCHMARK_SLACK_WEBHOOK_URL,
+            job_id,
+            total_inserted,
+        )
+
     return {'job_id': job_id, 'files': files_processed, 'inserted': total_inserted}
+
+
+def _send_slack_notification(webhook_url: str, job_id: str, inserted: int) -> None:
+    from slack_sdk.webhook import WebhookClient
+
+    client = WebhookClient(webhook_url)
+    client.send(text=f'Benchmark ingest complete: job_id={job_id}, records_inserted={inserted}')
+
+
+class NotifyTestForm(BaseModel):
+    url: str
+
+
+@router.post('/benchmark/notify-test')
+async def benchmark_notify_test(form_data: NotifyTestForm, user=Depends(get_admin_user)):
+    """Probe a URL to verify a notification destination is reachable."""
+    import requests
+
+    try:
+        resp = requests.get(form_data.url, timeout=10)
+        return {'status': resp.status_code}
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
 
 @router.get('/leaderboard', response_model=LeaderboardResponse)
