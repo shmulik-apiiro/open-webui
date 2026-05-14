@@ -534,6 +534,34 @@ class FeedbackTable:
             result = await db.execute(stmt)
             return [FeedbackModel.model_validate(fb) for fb in result.scalars().all()]
 
+    async def bulk_insert_feedbacks(
+        self,
+        user_id: str,
+        forms: list[FeedbackForm],
+        db: Optional[AsyncSession] = None,
+    ) -> int:
+        if not forms:
+            return 0
+        async with get_async_db_context(db) as db:
+            now = int(time.time())
+            records = [
+                Feedback(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    version=0,
+                    type=form.type,
+                    data=form.data.model_dump() if form.data else None,
+                    meta=form.meta,
+                    snapshot=form.snapshot.model_dump() if form.snapshot else None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                for form in forms
+            ]
+            db.add_all(records)
+            await db.commit()
+            return len(records)
+
     async def delete_all_feedbacks(self, db: Optional[AsyncSession] = None) -> bool:
         async with get_async_db_context(db) as db:
             result = await db.execute(delete(Feedback))

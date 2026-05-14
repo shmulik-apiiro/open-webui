@@ -1,6 +1,13 @@
 from typing import Optional
+import io
+import json
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+import shutil
+import tarfile
+import uuid
+from pathlib import Path, PurePosixPath
+
+from fastapi import APIRouter, Depends, File, HTTPException, status, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -19,7 +26,10 @@ from open_webui.models.feedbacks import (
 )
 
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import DATA_DIR
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.rate_limit import RateLimiter
+from open_webui.utils.redis import get_redis_client
 from open_webui.internal.db import get_async_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +37,66 @@ log = logging.getLogger(__name__)
 
 
 router = APIRouter()
+
+_INGEST_MAX_COMPRESSED_BYTES = 50 * 1024 * 1024
+_INGEST_MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+_INGEST_MAX_FILES = 100
+_INGEST_ALLOWED_MIME = frozenset({'application/gzip', 'application/x-gzip'})
+
+ingest_rate_limiter = RateLimiter(redis_client=get_redis_client(), limit=10, window=3600)
+
+
+def _extract_and_parse(content: bytes, extract_dir: Path) -> tuple[list, int, int]:
+    """Validate, extract a .tar.gz archive, and parse JSONL records.
+
+    Returns (forms, files_processed, skipped_records).
+    Raises ValueError on any archive safety violation.
+    """
+    import os
+
+    bio = io.BytesIO(content)
+    try:
+        with tarfile.open(fileobj=bio, mode='r:gz') as tf:
+            members = tf.getmembers()
+            if len(members) > _INGEST_MAX_FILES:
+                raise ValueError(f'Archive contains too many files (max {_INGEST_MAX_FILES})')
+            total_size = 0
+            base = str(extract_dir.resolve())
+            for m in members:
+                if not m.isreg():
+                    raise ValueError(f'Non-regular file in archive: {m.name!r}')
+                parts = PurePosixPath(m.name).parts
+                if '..' in parts or (parts and parts[0] == '/'):
+                    raise ValueError(f'Unsafe path in archive: {m.name!r}')
+                if not m.name.endswith('.jsonl'):
+                    raise ValueError(f'Non-JSONL file in archive: {m.name!r}')
+                total_size += m.size
+                if total_size > _INGEST_MAX_UNCOMPRESSED_BYTES:
+                    raise ValueError('Archive exceeds maximum uncompressed size')
+                target = str((extract_dir / m.name).resolve())
+                if not target.startswith(base + os.sep):
+                    raise ValueError(f'Path traversal detected: {m.name!r}')
+            for m in members:
+                tf.extract(m, path=extract_dir, set_attrs=False)
+    except tarfile.TarError as exc:
+        raise ValueError(f'Malformed archive: {exc}')
+
+    forms: list = []
+    skipped = 0
+    files_processed = 0
+    for jsonl_path in sorted(extract_dir.rglob('*.jsonl')):
+        files_processed += 1
+        with open(jsonl_path) as fh:
+            for line_no, raw in enumerate(fh, 1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    forms.append(FeedbackForm.model_validate(json.loads(raw)))
+                except Exception:
+                    log.warning('Skipping invalid record in %s line %d', jsonl_path.name, line_no)
+                    skipped += 1
+    return forms, files_processed, skipped
 
 
 # Leaderboard Elo Rating Computation
@@ -259,6 +329,43 @@ async def query_feedback_benchmark(
     except ValueError as e:
         log.warning('Invalid benchmark query from admin %s: %s', user.id, str(e))
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.post('/benchmark/ingest')
+async def ingest_benchmark_file(
+    file: UploadFile = File(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Upload a .tar.gz of JSONL evaluation records and bulk-insert into the feedback table."""
+    if ingest_rate_limiter.is_limited(f'benchmark_ingest:{user.id}'):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail='Rate limit exceeded. Try again later.')
+
+    content = await file.read()
+    if len(content) > _INGEST_MAX_COMPRESSED_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail='File exceeds 50 MB limit.')
+
+    import magic
+    mime = magic.from_buffer(content[:2048], mime=True)
+    if mime not in _INGEST_ALLOWED_MIME:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail='File must be a .tar.gz archive.')
+
+    job_id = str(uuid.uuid4())
+    extract_dir = Path(DATA_DIR) / 'benchmark_imports' / job_id
+    extract_dir.mkdir(parents=True, exist_ok=False)
+    log.info('Benchmark ingest started by admin %s, job_id=%s', user.id, job_id)
+
+    try:
+        forms, files_processed, skipped = await run_in_threadpool(_extract_and_parse, content, extract_dir)
+    except ValueError as exc:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        log.warning('Benchmark ingest job %s failed validation: %s', job_id, exc)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    inserted = await Feedbacks.bulk_insert_feedbacks(user_id=user.id, forms=forms, db=db)
+    log.info('Benchmark ingest job %s complete: %d files, %d inserted, %d skipped', job_id, files_processed, inserted, skipped)
+
+    return {'job_id': job_id, 'files_processed': files_processed, 'inserted': inserted, 'skipped': skipped}
 
 
 @router.get('/leaderboard/{model_id}/history', response_model=ModelHistoryResponse)
