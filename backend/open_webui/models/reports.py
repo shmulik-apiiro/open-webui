@@ -3,7 +3,7 @@ import uuid
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import BigInteger, Column, String, Text, JSON, select
+from sqlalchemy import BigInteger, Column, String, Text, JSON, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.internal.db import Base, get_async_db_context
@@ -45,6 +45,24 @@ class ComputedColumn(BaseModel):
     formula: str
 
 
+class AlertRegistration(BaseModel):
+    """A single channel-webhook alert registered on a saved report.
+
+    When the report's aggregate run finishes, ``channel_url`` is POSTed a
+    ``{"text": <rendered>}`` payload built from ``template`` — an f-string-style
+    string that may reference ``{report_name}``, ``{row_count}``, and
+    ``{generated_at}``.
+
+    ``mention`` is an optional token (e.g. ``@channel``, ``@here``, a Slack
+    user-id like ``U012AB3CD``) that is prepended to the rendered text so the
+    right people get pinged.  Leave it empty to omit any mention.
+    """
+
+    channel_url: str
+    mention: Optional[str] = None
+    template: str
+
+
 class ReportDefinition(BaseModel):
     """Structured schema for the JSON stored in the ``definition`` column.
 
@@ -56,6 +74,7 @@ class ReportDefinition(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     computed_columns: list[ComputedColumn] = []
+    alerts: list[AlertRegistration] = []
 
 
 class ReportModel(BaseModel):
@@ -128,6 +147,38 @@ class ReportsTable:
         db: Optional[AsyncSession] = None,
     ) -> Optional[ReportModel]:
         async with get_async_db_context(db) as db:
+            result = await db.execute(select(Report).filter_by(id=id))
+            row = result.scalars().first()
+            return ReportModel.model_validate(row) if row else None
+
+    async def update_definition(
+        self,
+        id: str,
+        definition: dict,
+        db: Optional[AsyncSession] = None,
+    ) -> Optional["ReportModel"]:
+        """Replace the ``definition`` JSON for report *id* and return the updated model.
+
+        Uses an explicit UPDATE statement so SQLAlchemy's JSON mutation-detection
+        quirks cannot silently drop changes to nested structures.  Returns
+        ``None`` when no row with *id* exists.
+
+        Parameters
+        ----------
+        id:
+            Primary key of the report to update.
+        definition:
+            Complete replacement definition dict (must be JSON-serialisable).
+        db:
+            Optional external session; a new session is opened when omitted.
+        """
+        async with get_async_db_context(db) as db:
+            await db.execute(
+                sa_update(Report)
+                .where(Report.id == id)
+                .values(definition=definition, updated_at=int(time.time()))
+            )
+            await db.commit()
             result = await db.execute(select(Report).filter_by(id=id))
             row = result.scalars().first()
             return ReportModel.model_validate(row) if row else None

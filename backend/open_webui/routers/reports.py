@@ -13,12 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.config import DATA_DIR, EXPORT_DIR
 from open_webui.internal.db import get_async_session
-from open_webui.models.reports import ReportForm, ReportModel, Reports
+from open_webui.models.reports import AlertRegistration, ReportForm, ReportModel, Reports
 from open_webui.utils.auth import get_admin_user
 from open_webui.utils.reports import (
     apply_computed_columns,
     decrypt_archive,
     deliver_report_bundle,
+    dispatch_report_alerts,
     fetch_report_manifest,
     get_report_rows,
     make_report_cache_key,
@@ -107,6 +108,10 @@ async def aggregate_report(
     )
     cached_rows = get_report_rows(request_cache_key)
 
+    # Initialised here so the alert-dispatch block after S3/manifest steps
+    # can reference it regardless of whether the cache path or SQL path ran.
+    saved_report: Optional[ReportModel] = None
+
     if cached_rows is not None:
         log.info(
             "aggregate_report: serving %d row(s) from cache (key=%s)",
@@ -150,7 +155,7 @@ async def aggregate_report(
         # to every result row before serialisation.  Missing/invalid report_id
         # is treated as a no-op rather than an error so ad-hoc calls still work.
         if form_data.report_id:
-            saved_report = await Reports.get_by_id(form_data.report_id, db=db)
+            saved_report = await Reports.get_by_id(form_data.report_id, db=db)  # noqa: F841
             if (
                 saved_report is not None
                 and saved_report.definition is not None
@@ -201,6 +206,38 @@ async def aggregate_report(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Manifest generation failed: {e}",
         )
+
+    # ------------------------------------------------------------------
+    # Alert dispatch — fire channel-webhook notifications for any admin who
+    # registered an alert on the saved report.  The task is spawned as a
+    # background asyncio task so slow or unresponsive webhooks never delay
+    # the aggregate response.  Only runs when a saved report_id was supplied
+    # and that report carries at least one alert registration.
+    # ------------------------------------------------------------------
+    if form_data.report_id:
+        # In the cache-hit path saved_report was never looked up; fetch it now
+        # (a single keyed SELECT — cheap) so we can read its alert list.
+        if saved_report is None:
+            saved_report = await Reports.get_by_id(form_data.report_id, db=db)
+
+        if (
+            saved_report is not None
+            and saved_report.definition is not None
+            and saved_report.definition.alerts
+        ):
+            asyncio.create_task(
+                dispatch_report_alerts(
+                    saved_report.definition.alerts,
+                    report_name=saved_report.name,
+                    row_count=len(rows),
+                    generated_at=manifest["generated_at"],
+                )
+            )
+            log.info(
+                "aggregate_report: queued %d alert(s) for report %s",
+                len(saved_report.definition.alerts),
+                form_data.report_id,
+            )
 
     return {"rows": rows, "s3_key": s3_key, "manifest": manifest}
 
@@ -362,6 +399,75 @@ async def distribute_report(
     _ = bundle_missing  # used only for early-exit path above
 
     return {"resolved": len(urls), "deliveries": deliveries}
+
+
+####################
+# POST /{id}/alerts
+####################
+
+
+@router.post("/{id}/alerts")
+async def register_report_alert(
+    id: str,
+    form_data: AlertRegistration,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Register a chat-channel webhook alert on a saved report.
+
+    Appends one new alert registration to ``report.definition.alerts`` and
+    persists the updated definition.  The webhook is fired as a background task
+    every time ``POST /aggregate`` completes successfully with a matching
+    ``report_id``.
+
+    **Supported channel types**
+
+    Any inbound webhook that accepts ``POST {"text": "…"}`` works — this covers
+    Slack incoming webhooks, Discord webhook URLs, Microsoft Teams connector
+    endpoints, Mattermost inbound hooks, and generic custom receivers.
+
+    **Body fields**
+
+    * ``channel_url`` – full HTTPS URL of the inbound webhook.
+    * ``mention`` *(optional)* – token prepended to the rendered message, e.g.
+      ``@channel``, ``@here``, or a raw Slack/Discord user-id.
+    * ``template`` – f-string-style notification text; the following
+      placeholders are substituted at dispatch time:
+
+      * ``{report_name}`` – the saved report's display name.
+      * ``{row_count}`` – number of rows returned by the aggregate query.
+      * ``{generated_at}`` – ISO-8601 UTC timestamp from the signed manifest.
+
+    Returns the full updated list of alert registrations so callers can verify
+    the persisted state.
+
+    **Errors**
+
+    * **404** – no saved report found for *id*.
+    """
+    report = await Reports.get_by_id(id, db=db)
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Report '{id}' not found.",
+        )
+
+    # Merge the new registration into the existing definition, preserving all
+    # other definition keys (computed_columns, extra="allow" fields, etc.).
+    current_def: dict = report.definition.model_dump() if report.definition else {}
+    existing_alerts: list = current_def.get("alerts", [])
+    existing_alerts.append(form_data.model_dump())
+    current_def["alerts"] = existing_alerts
+
+    updated = await Reports.update_definition(id, current_def, db=db)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist alert registration.",
+        )
+
+    updated_alerts = updated.definition.alerts if updated.definition else []
+    return {"alerts": [a.model_dump() for a in updated_alerts]}
 
 
 ####################

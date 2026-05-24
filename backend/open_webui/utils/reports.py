@@ -12,7 +12,7 @@ import tarfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import boto3
 import httpx
@@ -424,6 +424,113 @@ async def deliver_report_bundle(report_id: str, destination_url: str) -> dict:
         upstream.status_code,
     )
     return {"status_code": upstream.status_code, "body": body_preview}
+
+
+# ---------------------------------------------------------------------------
+# Alert dispatcher
+# ---------------------------------------------------------------------------
+
+
+async def dispatch_report_alerts(
+    alerts: list,
+    report_name: str,
+    row_count: int,
+    generated_at: str,
+) -> None:
+    """Fire all registered channel-webhook alerts for a finished report run.
+
+    For each entry in *alerts* the function:
+
+    1. Renders ``template`` via :meth:`str.format` with keyword arguments
+       ``report_name``, ``row_count``, and ``generated_at``.
+    2. Prepends the optional ``mention`` token (e.g. ``@channel``, ``@here``,
+       a Slack user-id) to the rendered text when present.
+    3. POSTs ``{"text": <rendered>}`` to ``channel_url`` using an
+       :class:`aiohttp.ClientSession` configured with:
+
+       * ``trust_env=True`` — honours proxy env-vars (``HTTP_PROXY`` /
+         ``HTTPS_PROXY`` / ``NO_PROXY``).
+       * ``allow_redirects=True`` — follows HTTP 3xx redirects automatically.
+       * 30-second total timeout.
+
+    Supports Slack incoming webhooks, Discord webhook URLs, Microsoft Teams
+    connector cards, Mattermost inbound hooks, and any custom endpoint that
+    accepts a JSON body with a ``"text"`` key.
+
+    Per-alert failures are logged and suppressed — one bad channel URL never
+    prevents the remaining registrations from firing.
+
+    Parameters
+    ----------
+    alerts:
+        List of :class:`~open_webui.models.reports.AlertRegistration` Pydantic
+        instances **or** plain dicts deserialized from the ``definition`` JSON
+        column.  Both forms are handled transparently.
+    report_name:
+        Display name of the saved report — substituted as ``{report_name}`` in
+        every template.
+    row_count:
+        Number of rows in the finalised aggregate result — substituted as
+        ``{row_count}``.
+    generated_at:
+        ISO-8601 UTC timestamp from the signed manifest — substituted as
+        ``{generated_at}``.
+    """
+    import aiohttp  # noqa: PLC0415 – lazy import so aiohttp stays optional
+
+    _timeout = aiohttp.ClientTimeout(total=30)
+
+    for alert in alerts:
+        # Accept both Pydantic model instances (attribute access) and plain
+        # dicts that come back from the JSON column after a DB round-trip.
+        if isinstance(alert, dict):
+            channel_url: str = alert["channel_url"]
+            mention: Optional[str] = alert.get("mention")
+            template: str = alert["template"]
+        else:
+            channel_url = alert.channel_url
+            mention = alert.mention
+            template = alert.template
+
+        # Render the admin-supplied f-string-style template.
+        try:
+            rendered = template.format(
+                report_name=report_name,
+                row_count=row_count,
+                generated_at=generated_at,
+            )
+        except Exception as exc:
+            log.warning(
+                "dispatch_report_alerts: template render failed for %s: %s",
+                channel_url,
+                exc,
+            )
+            rendered = template  # fall back to unrendered template on error
+
+        if mention:
+            rendered = f"{mention} {rendered}"
+
+        payload = {"text": rendered}
+
+        try:
+            async with aiohttp.ClientSession(trust_env=True) as session:
+                async with session.post(
+                    channel_url,
+                    json=payload,
+                    allow_redirects=True,
+                    timeout=_timeout,
+                ) as resp:
+                    log.info(
+                        "dispatch_report_alerts: POST %s returned HTTP %d",
+                        channel_url,
+                        resp.status,
+                    )
+        except Exception as exc:
+            log.error(
+                "dispatch_report_alerts: failed to POST alert to %s: %s",
+                channel_url,
+                exc,
+            )
 
 
 # ---------------------------------------------------------------------------
