@@ -1017,6 +1017,13 @@ AZURE_STORAGE_KEY = os.environ.get('AZURE_STORAGE_KEY', None)
 UPLOAD_DIR = DATA_DIR / 'uploads'
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+####################################
+# Export DIR
+####################################
+
+EXPORT_DIR = DATA_DIR / 'reports' / 'exports'
+EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+
 
 ####################################
 # Cache DIR

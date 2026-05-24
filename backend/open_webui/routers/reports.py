@@ -4,12 +4,13 @@ import uuid
 from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Form, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, Form, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from open_webui.config import DATA_DIR
+from open_webui.config import DATA_DIR, EXPORT_DIR
 from open_webui.internal.db import get_async_session
 from open_webui.models.reports import ReportForm, ReportModel, Reports
 from open_webui.utils.auth import get_admin_user
@@ -292,3 +293,33 @@ async def import_reports(
         "imported": len(inserted),
         "reports": [r.model_dump() for r in inserted],
     }
+
+
+####################
+# GET /{id}/download
+####################
+
+
+@router.get("/{id}/download")
+async def download_report_bundle(
+    id: str,
+    filename: str = Query(..., description="File to download, e.g. bundle.json or summary.csv"),
+    user=Depends(get_admin_user),
+):
+    """Stream a previously-generated export file back to the admin.
+
+    Files are served from ``EXPORT_DIR/{id}/{filename}``
+    (``data/reports/exports/{id}/`` on disk).  Pass the exact filename via
+    the ``filename`` query parameter — e.g. ``?filename=bundle.json`` or
+    ``?filename=summary.csv``.
+
+    Returns a ``FileResponse`` (chunked streaming) on success, or **404** when
+    the requested file does not exist.
+    """
+    export_path = EXPORT_DIR / id / filename
+    if not export_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Export file '{filename}' not found for report '{id}'.",
+        )
+    return FileResponse(path=export_path, filename=filename)
