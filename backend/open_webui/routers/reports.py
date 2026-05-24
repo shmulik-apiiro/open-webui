@@ -17,8 +17,10 @@ from open_webui.utils.auth import get_admin_user
 from open_webui.utils.reports import (
     decrypt_archive,
     deliver_report_bundle,
+    fetch_report_manifest,
     unpack_import_archive,
     upload_report_bundle,
+    write_report_manifest,
 )
 
 log = logging.getLogger(__name__)
@@ -129,7 +131,16 @@ async def aggregate_report(
             detail=f"S3 upload failed: {e}",
         )
 
-    return {"rows": rows, "s3_key": s3_key}
+    try:
+        manifest = write_report_manifest(report_id, form_data.filename, rendered_bytes)
+    except Exception as e:
+        log.error(f"aggregate_report manifest write error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Manifest generation failed: {e}",
+        )
+
+    return {"rows": rows, "s3_key": s3_key, "manifest": manifest}
 
 
 ####################
@@ -293,6 +304,50 @@ async def import_reports(
         "imported": len(inserted),
         "reports": [r.model_dump() for r in inserted],
     }
+
+
+####################
+# GET /{id}/manifest
+####################
+
+
+@router.get("/{id}/manifest")
+async def get_report_manifest(
+    id: str,
+    user=Depends(get_admin_user),
+):
+    """Return the ``manifest.json`` that was written when the report bundle was
+    finalised.
+
+    The manifest is fetched from S3 at::
+
+        {S3_KEY_PREFIX}reports/{id}/manifest.json
+
+    and returned as JSON.  It contains:
+
+    * ``report_id`` – the report UUID.
+    * ``filename`` – the data artifact filename.
+    * ``sha256`` – hex-encoded SHA-256 of the bundle bytes.
+    * ``generated_at`` – ISO-8601 UTC timestamp from bundle creation.
+    * ``signature`` – base64 ECDSA P-256 signature over the canonical JSON of
+      the four fields above, computed with the server's signing key.
+
+    Returns **404** when no manifest has been stored for *id*.
+    """
+    try:
+        manifest = fetch_report_manifest(id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
+    except Exception as exc:
+        log.error("get_report_manifest error for report %s: %s", id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to fetch manifest: {exc}",
+        )
+    return manifest
 
 
 ####################

@@ -2,11 +2,14 @@
 Utility helpers for the reports pipeline.
 """
 
+import base64
+import hashlib
 import io
 import json
 import logging
 import os
 import tarfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +167,172 @@ async def deliver_report_bundle(report_id: str, destination_url: str) -> dict:
         upstream.status_code,
     )
     return {"status_code": upstream.status_code, "body": body_preview}
+
+
+# ---------------------------------------------------------------------------
+# Manifest helpers
+# ---------------------------------------------------------------------------
+
+
+def sign_manifest(manifest_body: dict) -> str:
+    """Sign the canonical JSON of *manifest_body* with ECDSA P-256.
+
+    The private key is loaded from the ``WEBUI_REPORT_SIGNING_KEY`` environment
+    variable, which must hold a PEM-encoded P-256 (NIST256p) private key.  The
+    function produces a deterministic signature (RFC 6979) using SHA-256 as the
+    digest, and returns the raw (r‖s) signature bytes encoded as base64.
+
+    Parameters
+    ----------
+    manifest_body:
+        The manifest fields to sign — **must not** include the ``"signature"``
+        key yet.  The dict is serialised as compact, sorted-key JSON and
+        encoded as UTF-8 before signing.
+
+    Returns
+    -------
+    str
+        Base64-encoded ECDSA signature (64 bytes for P-256 → 88 base64 chars).
+
+    Raises
+    ------
+    RuntimeError
+        If ``WEBUI_REPORT_SIGNING_KEY`` is not set or is empty.
+    ValueError
+        If the PEM data cannot be parsed as a P-256 private key.
+    """
+    from ecdsa import SigningKey  # noqa: PLC0415 – lazy import, ecdsa is optional dep
+
+    pem = os.environ.get("WEBUI_REPORT_SIGNING_KEY", "").strip()
+    if not pem:
+        raise RuntimeError(
+            "WEBUI_REPORT_SIGNING_KEY is not set; cannot sign report manifest"
+        )
+
+    try:
+        sk = SigningKey.from_pem(pem)
+    except Exception as exc:
+        raise ValueError(f"Failed to load P-256 signing key from PEM: {exc}") from exc
+
+    canonical = json.dumps(manifest_body, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    sig_bytes = sk.sign_deterministic(canonical, hashfunc=hashlib.sha256)
+    return base64.b64encode(sig_bytes).decode("ascii")
+
+
+def write_report_manifest(
+    report_id: str, filename: str, bundle_bytes: bytes
+) -> dict:
+    """Build, sign, and upload ``manifest.json`` to S3 next to the report bundle.
+
+    The manifest contains:
+
+    * ``report_id`` – UUID identifying this report run.
+    * ``filename`` – the data artifact name (e.g. ``q3-active-users.json``).
+    * ``sha256`` – hex-encoded SHA-256 digest of *bundle_bytes*.
+    * ``generated_at`` – ISO-8601 UTC timestamp of the call.
+    * ``signature`` – base64 ECDSA P-256 signature over the canonical JSON of
+      the four fields above (sorted keys, no extra whitespace, UTF-8).
+
+    The manifest is stored at::
+
+        {S3_KEY_PREFIX}reports/{report_id}/manifest.json
+
+    Parameters
+    ----------
+    report_id:
+        Same UUID used when :func:`upload_report_bundle` stored the artifact.
+    filename:
+        The data artifact filename.
+    bundle_bytes:
+        Raw bytes of the uploaded bundle (used to compute the SHA-256 digest).
+
+    Returns
+    -------
+    dict
+        The full manifest dict (including ``signature``).
+
+    Raises
+    ------
+    RuntimeError
+        If ``WEBUI_REPORT_SIGNING_KEY`` is not set.
+    """
+    sha256_hex = hashlib.sha256(bundle_bytes).hexdigest()
+    generated_at = datetime.now(timezone.utc).isoformat()
+
+    # Build the body that will be signed (sorted so canonical form is stable).
+    manifest_body: dict = {
+        "filename": filename,
+        "generated_at": generated_at,
+        "report_id": report_id,
+        "sha256": sha256_hex,
+    }
+
+    signature = sign_manifest(manifest_body)
+    manifest: dict = {**manifest_body, "signature": signature}
+
+    manifest_bytes = json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8")
+
+    prefix = (S3_KEY_PREFIX or "").rstrip("/")
+    key = (
+        f"{prefix}/reports/{report_id}/manifest.json"
+        if prefix
+        else f"reports/{report_id}/manifest.json"
+    )
+
+    s3 = _build_s3_client()
+    s3.put_object(
+        Bucket=S3_BUCKET_NAME,
+        Key=key,
+        Body=manifest_bytes,
+        ContentType="application/json",
+    )
+
+    log.info("Uploaded report manifest to s3://%s/%s", S3_BUCKET_NAME, key)
+    return manifest
+
+
+def fetch_report_manifest(report_id: str) -> dict:
+    """Fetch ``manifest.json`` from S3 for the given *report_id*.
+
+    Parameters
+    ----------
+    report_id:
+        UUID of the report whose manifest is requested.
+
+    Returns
+    -------
+    dict
+        Parsed manifest dict.
+
+    Raises
+    ------
+    LookupError
+        If no manifest exists under the expected S3 key.
+    """
+    from botocore.exceptions import ClientError  # noqa: PLC0415
+
+    prefix = (S3_KEY_PREFIX or "").rstrip("/")
+    key = (
+        f"{prefix}/reports/{report_id}/manifest.json"
+        if prefix
+        else f"reports/{report_id}/manifest.json"
+    )
+
+    s3 = _build_s3_client()
+    try:
+        resp = s3.get_object(Bucket=S3_BUCKET_NAME, Key=key)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code == "NoSuchKey":
+            raise LookupError(
+                f"No manifest found for report {report_id!r} "
+                f"(s3://{S3_BUCKET_NAME}/{key})"
+            ) from exc
+        raise
+
+    return json.loads(resp["Body"].read())
 
 
 # ---------------------------------------------------------------------------
