@@ -21,6 +21,7 @@ from open_webui.utils.redis import get_redis_client
 from open_webui.utils.reports import (
     deliver_report_bundle,
     fetch_report_bundle,
+    sign_manifest,
     unpack_import_archive,
     upload_report_bundle,
 )
@@ -46,6 +47,13 @@ _import_rate_limiter = RateLimiter(
 
 # Rate-limit download calls to 30 per minute per admin user.
 _download_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(),
+    limit=30,
+    window=60,
+)
+
+# Rate-limit manifest calls to 30 per minute per admin user.
+_manifest_rate_limiter = RateLimiter(
     redis_client=get_redis_client(),
     limit=30,
     window=60,
@@ -493,6 +501,36 @@ async def aggregate(
             detail="Report upload failed.",
         )
 
+    # Build, sign, and upload the manifest alongside the bundle.
+    try:
+        manifest = sign_manifest(report_id, body.filename, data)
+    except RuntimeError as exc:
+        log.error(
+            "reports.aggregate manifest signing failed admin user_id=%s report_id=%s: %s",
+            user.id,
+            report_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Manifest signing failed.",
+        )
+
+    manifest_data = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    try:
+        upload_report_bundle(report_id, "manifest.json", manifest_data)
+    except (ValueError, RuntimeError) as exc:
+        log.error(
+            "reports.aggregate manifest upload failed admin user_id=%s report_id=%s: %s",
+            user.id,
+            report_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Manifest upload failed.",
+        )
+
     return AggregateResponse(metric=body.metric, period=body.period, rows=rows, s3_key=s3_key)
 
 
@@ -720,3 +758,75 @@ async def download_report(
     )
 
     return FileResponse(file_path)
+
+
+####################
+# GET /{id}/manifest
+####################
+
+
+@router.get(
+    "/{id}/manifest",
+    summary="Retrieve the signed manifest for a report bundle (admin only)",
+)
+async def get_report_manifest(
+    id: str,
+    user: UserModel = Depends(get_admin_user),
+) -> dict:
+    if _manifest_rate_limiter.is_limited(f"manifest:{user.id}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many manifest requests. Please wait before retrying.",
+        )
+
+    if not _REPORT_ID_RE.match(id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="report_id must be a valid UUID.",
+        )
+
+    log.info(
+        "reports.manifest called admin user_id=%s report_id=%s",
+        user.id,
+        id,
+    )
+
+    try:
+        manifest_data = fetch_report_bundle(report_id=id, filename="manifest.json")
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Manifest not found.",
+        )
+    except (ValueError, RuntimeError) as exc:
+        log.error(
+            "reports.manifest fetch failed admin user_id=%s report_id=%s: %s",
+            user.id,
+            id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to retrieve manifest.",
+        )
+
+    try:
+        manifest = json.loads(manifest_data.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        log.error(
+            "reports.manifest parse failed admin user_id=%s report_id=%s: %s",
+            user.id,
+            id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to parse manifest.",
+        )
+
+    log.info(
+        "reports.manifest served admin user_id=%s report_id=%s",
+        user.id,
+        id,
+    )
+    return manifest

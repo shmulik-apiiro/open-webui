@@ -999,6 +999,8 @@ S3_REGION_NAME = os.environ.get('S3_REGION_NAME', None)
 S3_BUCKET_NAME = os.environ.get('S3_BUCKET_NAME', None)
 S3_KEY_PREFIX = os.environ.get('S3_KEY_PREFIX', None)
 S3_ENDPOINT_URL = os.environ.get('S3_ENDPOINT_URL', None)
+
+WEBUI_REPORT_SIGNING_KEY = os.environ.get('WEBUI_REPORT_SIGNING_KEY', None)
 S3_USE_ACCELERATE_ENDPOINT = os.environ.get('S3_USE_ACCELERATE_ENDPOINT', 'false').lower() == 'true'
 S3_ADDRESSING_STYLE = os.environ.get('S3_ADDRESSING_STYLE', None)
 S3_ENABLE_TAGGING = os.getenv('S3_ENABLE_TAGGING', 'false').lower() == 'true'

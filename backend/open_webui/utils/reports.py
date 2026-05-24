@@ -5,6 +5,7 @@ Kept intentionally self-contained so the report upload flow does not depend
 on the generic StorageProvider abstraction used by the rest of the app.
 """
 
+import hashlib
 import io
 import ipaddress
 import json
@@ -15,6 +16,7 @@ import socket
 import tarfile
 import urllib.parse
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
@@ -22,6 +24,7 @@ import httpx
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from Crypto.Cipher import AES
+from ecdsa import SigningKey
 
 from open_webui.env import DATA_DIR
 from open_webui.config import (
@@ -31,6 +34,7 @@ from open_webui.config import (
     S3_KEY_PREFIX,
     S3_REGION_NAME,
     S3_SECRET_ACCESS_KEY,
+    WEBUI_REPORT_SIGNING_KEY,
 )
 
 # Maximum bytes of the upstream response body returned to the caller.
@@ -313,6 +317,82 @@ async def deliver_report_bundle(
         len(response.content),
     )
     return response.status_code, body_excerpt
+
+
+# ---------------------------------------------------------------------------
+# Manifest signing
+# ---------------------------------------------------------------------------
+
+
+def sign_manifest(report_id: str, filename: str, data: bytes) -> dict:
+    """
+    Build and ECDSA-sign a manifest for the given report bundle.
+
+    The manifest body (all fields except ``signature``) is serialised as
+    canonical JSON (``sort_keys=True``, compact separators, UTF-8) before
+    signing so the verifier can reproduce the exact byte sequence.
+
+    Parameters
+    ----------
+    report_id:
+        UUID of the report run.
+    filename:
+        Name of the bundle artifact stored alongside this manifest.
+    data:
+        Raw bundle bytes.  Their SHA-256 digest is recorded in the manifest.
+
+    Returns
+    -------
+    dict
+        Manifest with keys ``report_id``, ``filename``, ``sha256``,
+        ``generated_at``, and ``signature`` (hex-encoded ECDSA-P256 sig).
+
+    Raises
+    ------
+    RuntimeError
+        If ``WEBUI_REPORT_SIGNING_KEY`` is not configured or the PEM is
+        malformed / incompatible with P-256.
+    """
+    pem = WEBUI_REPORT_SIGNING_KEY
+    if not pem:
+        raise RuntimeError(
+            "WEBUI_REPORT_SIGNING_KEY is not configured; cannot sign manifest."
+        )
+
+    try:
+        sk = SigningKey.from_pem(
+            pem if isinstance(pem, bytes) else pem.encode("utf-8")
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "Failed to load WEBUI_REPORT_SIGNING_KEY: invalid PEM."
+        ) from exc
+
+    sha256_hex = hashlib.sha256(data).hexdigest()
+    generated_at = datetime.now(timezone.utc).isoformat()
+
+    body: dict = {
+        "filename": filename,
+        "generated_at": generated_at,
+        "report_id": report_id,
+        "sha256": sha256_hex,
+    }
+    # Canonical serialisation: sorted keys, compact separators, UTF-8.
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    try:
+        signature_bytes = sk.sign_deterministic(canonical, hashfunc=hashlib.sha256)
+    except Exception as exc:
+        raise RuntimeError("ECDSA signing failed.") from exc
+
+    manifest = dict(body)
+    manifest["signature"] = signature_bytes.hex()
+    log.info(
+        "sign_manifest completed report_id=%s filename=%s",
+        report_id,
+        filename,
+    )
+    return manifest
 
 
 # ---------------------------------------------------------------------------
