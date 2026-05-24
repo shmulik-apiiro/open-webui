@@ -37,6 +37,85 @@ log = logging.getLogger(__name__)
 _DELIVER_TIMEOUT = 30.0  # seconds
 _BODY_PREVIEW_BYTES = 4096
 
+# Builtins made available inside computed-column formula expressions.
+# Deliberately minimal: only pure math helpers are exposed so admins cannot
+# call __import__, open files, or execute arbitrary code.
+_FORMULA_BUILTINS: dict[str, Any] = {
+    "abs": abs,
+    "max": max,
+    "min": min,
+    "round": round,
+    "sum": sum,
+}
+
+
+def apply_computed_columns(row: dict, computed_columns: list) -> dict:
+    """Evaluate each computed column formula against *row* and return an extended copy.
+
+    Each entry in *computed_columns* must expose ``name`` and ``formula``
+    either as object attributes (e.g. a :class:`~open_webui.models.reports.ComputedColumn`
+    Pydantic instance) or as plain dict keys.
+
+    The formula is a restricted Python expression evaluated with:
+
+    * The row's current column values available as local variables.
+    * Only the builtins listed in ``_FORMULA_BUILTINS`` (``abs``, ``max``,
+      ``min``, ``round``, ``sum``) — no access to ``__import__``, ``open``,
+      or any other built-in callable.
+
+    Computed columns are applied in order, so a later formula may reference
+    a column produced by an earlier one.
+
+    Parameters
+    ----------
+    row:
+        A single result row as a plain dict (column name → value).
+    computed_columns:
+        List of ``ComputedColumn`` model instances **or** plain dicts with
+        ``name`` and ``formula`` keys, taken from the report definition's
+        ``computed_columns`` field.
+
+    Returns
+    -------
+    dict
+        A new dict with all original columns plus one key per computed column.
+        If a formula raises an exception the column value is set to ``None``
+        and a warning is logged; other columns are still evaluated.
+    """
+    if not computed_columns:
+        return row
+
+    result: dict = dict(row)
+
+    for col in computed_columns:
+        # Accept both Pydantic model instances (attribute access) and plain dicts.
+        if isinstance(col, dict):
+            name: str = col["name"]
+            formula: str = col["formula"]
+        else:
+            name = col.name
+            formula = col.formula
+
+        try:
+            value = eval(  # noqa: S307 – restricted namespace, admin-supplied formula
+                formula,
+                {"__builtins__": _FORMULA_BUILTINS},
+                dict(result),  # copy so formulas cannot mutate the accumulator
+            )
+        except Exception as exc:
+            log.warning(
+                "apply_computed_columns: formula %r for column %r raised %s: %s",
+                formula,
+                name,
+                type(exc).__name__,
+                exc,
+            )
+            value = None
+
+        result[name] = value
+
+    return result
+
 
 def upload_report_bundle(report_id: str, filename: str, rendered_bytes: bytes) -> str:
     """Push *rendered_bytes* to S3 and return the resulting object key.

@@ -16,6 +16,7 @@ from open_webui.internal.db import get_async_session
 from open_webui.models.reports import ReportForm, ReportModel, Reports
 from open_webui.utils.auth import get_admin_user
 from open_webui.utils.reports import (
+    apply_computed_columns,
     decrypt_archive,
     deliver_report_bundle,
     fetch_report_manifest,
@@ -56,6 +57,9 @@ class AggregateRequest(BaseModel):
     period: Literal["day", "week", "month"]
     where: Optional[str] = None
     filename: str
+    # Optional: reference a saved Report whose ``definition.computed_columns``
+    # should be evaluated against every result row after the SQL query runs.
+    report_id: Optional[str] = None
 
 
 ####################
@@ -119,6 +123,31 @@ async def aggregate_report(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Query execution failed: {e}",
         )
+
+    # If the caller referenced a saved report, apply its computed columns to
+    # every result row before serialisation.  Missing/invalid report_id is
+    # treated as a no-op rather than an error so ad-hoc calls still work.
+    if form_data.report_id:
+        saved_report = await Reports.get_by_id(form_data.report_id, db=db)
+        if (
+            saved_report is not None
+            and saved_report.definition is not None
+            and saved_report.definition.computed_columns
+        ):
+            rows = [
+                apply_computed_columns(row, saved_report.definition.computed_columns)
+                for row in rows
+            ]
+            log.info(
+                "aggregate_report: applied %d computed column(s) from report %s",
+                len(saved_report.definition.computed_columns),
+                form_data.report_id,
+            )
+        elif saved_report is None:
+            log.warning(
+                "aggregate_report: report_id %r not found; skipping computed columns",
+                form_data.report_id,
+            )
 
     # Serialise rows and push to S3.
     report_id = str(uuid.uuid4())

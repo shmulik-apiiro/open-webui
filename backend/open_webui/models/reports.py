@@ -29,20 +29,49 @@ class Report(Base):
 ####################
 
 
+class ComputedColumn(BaseModel):
+    """A single admin-defined derived metric for a report.
+
+    ``formula`` is a Python expression that may reference any column already
+    present in the aggregate result row by name, e.g.::
+
+        tokens_per_message: total_tokens / max(message_count, 1)
+
+    Only a small set of safe math builtins (``abs``, ``max``, ``min``,
+    ``round``, ``sum``) are available inside the formula.
+    """
+
+    name: str
+    formula: str
+
+
+class ReportDefinition(BaseModel):
+    """Structured schema for the JSON stored in the ``definition`` column.
+
+    ``extra="allow"`` preserves any additional keys that admins may have
+    placed in the definition blob so that unrecognised fields are never
+    silently dropped on read-back.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    computed_columns: list[ComputedColumn] = []
+
+
 class ReportModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
     owner_id: str
     name: str
-    definition: Optional[dict] = None
+    definition: Optional[ReportDefinition] = None
     created_at: int
     updated_at: int
 
 
 class ReportForm(BaseModel):
     name: str
-    definition: Optional[dict] = None
+    definition: Optional[ReportDefinition] = None
 
 
 ####################
