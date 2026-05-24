@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, field_validator
 from sqlalchemy import text
@@ -21,6 +21,7 @@ from open_webui.utils.redis import get_redis_client
 from open_webui.utils.reports import (
     deliver_report_bundle,
     fetch_report_bundle,
+    resolve_ldap_audience,
     sign_manifest,
     unpack_import_archive,
     upload_report_bundle,
@@ -56,6 +57,15 @@ _download_rate_limiter = RateLimiter(
 _manifest_rate_limiter = RateLimiter(
     redis_client=get_redis_client(),
     limit=30,
+    window=60,
+)
+
+# Rate-limit distribute calls to 5 per minute per admin user.
+# Each call may trigger multiple outbound deliveries; a tight limit prevents
+# both LDAP DoS and webhook-endpoint flooding.
+_distribute_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(),
+    limit=5,
     window=60,
 )
 
@@ -291,6 +301,62 @@ class ImportResponse(BaseModel):
     import_id: str
     imported_count: int
     report_ids: list[str]
+
+
+# Strict group pattern: alphanumeric start, then alphanumeric/hyphen/underscore/dot,
+# with an optional trailing '*' wildcard.  Mirrors _LDAP_GROUP_RE in utils/reports.py
+# so validation fails fast at the Pydantic layer before reaching the LDAP layer.
+_DISTRIBUTE_GROUP_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._\-]{0,252}\*?$")
+
+
+class DistributeRequest(BaseModel):
+    group: str
+    filename: str
+    cc: list[str] = []
+
+    @field_validator("group")
+    @classmethod
+    def validate_group(cls, v: str) -> str:
+        if not _DISTRIBUTE_GROUP_RE.match(v):
+            raise ValueError(
+                "group must start with an alphanumeric character and contain only "
+                "alphanumeric characters, hyphens, underscores, or dots "
+                "(max 254 chars), with an optional trailing '*'."
+            )
+        return v
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename_distribute(cls, v: str) -> str:
+        if not _SAFE_FILENAME_RE.match(v) or ".." in v or "/" in v or "\\" in v:
+            raise ValueError(
+                "filename must start with an alphanumeric character and contain only "
+                "alphanumeric characters, hyphens, underscores, or dots (max 255 chars). "
+                "Path separators and traversal sequences are not allowed."
+            )
+        return v
+
+    @field_validator("cc")
+    @classmethod
+    def validate_cc_items(cls, v: list[str]) -> list[str]:
+        for idx, item in enumerate(v):
+            if "=" not in item:
+                raise ValueError(
+                    f"cc[{idx}] must be an 'attr=value' pair (missing '=')."
+                )
+        return v
+
+
+class DistributeDeliveryResult(BaseModel):
+    index: int
+    upstream_status: Optional[int] = None
+    error: Optional[str] = None
+
+
+class DistributeResponse(BaseModel):
+    resolved_count: int
+    delivered_count: int
+    results: list[DistributeDeliveryResult]
 
 
 ####################
@@ -667,6 +733,162 @@ async def deliver_report(
     return DeliverResponse(
         upstream_status=upstream_status,
         upstream_body=upstream_body.decode("utf-8", errors="replace"),
+    )
+
+
+####################
+# POST /{id}/distribute
+####################
+
+
+@router.post(
+    "/{id}/distribute",
+    response_model=DistributeResponse,
+    summary="Fan a report bundle out to an LDAP-resolved audience (admin only)",
+)
+async def distribute_report(
+    id: str,
+    body: DistributeRequest,
+    request: Request,
+    user: UserModel = Depends(get_admin_user),
+) -> DistributeResponse:
+    if _distribute_rate_limiter.is_limited(f"distribute:{user.id}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many distribute requests. Please wait before retrying.",
+        )
+
+    if not _REPORT_ID_RE.match(id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="report_id must be a valid UUID.",
+        )
+
+    log.info(
+        "reports.distribute called admin user_id=%s report_id=%s",
+        user.id,
+        id,
+    )
+
+    # Object-level authorization: the calling admin must own this report.
+    report = await Reports.get_by_id(id)
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not found.",
+        )
+    if report.owner_id != user.id:
+        log.warning(
+            "reports.distribute authorization denied user_id=%s report_id=%s owner_id=%s",
+            user.id,
+            id,
+            report.owner_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to distribute this report.",
+        )
+
+    # Fetch the bundle from S3.
+    try:
+        data = fetch_report_bundle(report_id=id, filename=body.filename)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report bundle not found in S3.",
+        )
+    except (ValueError, RuntimeError) as exc:
+        log.error(
+            "reports.distribute S3 fetch failed admin user_id=%s report_id=%s: %s",
+            user.id,
+            id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to retrieve report bundle.",
+        )
+
+    # Resolve LDAP audience; read config from app state so runtime updates
+    # (via the admin config UI) take effect immediately.
+    cfg = request.app.state.config
+    try:
+        webhook_urls = await resolve_ldap_audience(
+            group=body.group,
+            cc=body.cc,
+            ldap_host=cfg.LDAP_SERVER_HOST,
+            ldap_port=cfg.LDAP_SERVER_PORT,
+            ldap_app_dn=cfg.LDAP_APP_DN,
+            ldap_app_password=cfg.LDAP_APP_PASSWORD,
+            ldap_search_base=cfg.LDAP_SEARCH_BASE,
+            ldap_use_tls=cfg.LDAP_USE_TLS,
+            ldap_ca_cert_file=cfg.LDAP_CA_CERT_FILE,
+            ldap_validate_cert=cfg.LDAP_VALIDATE_CERT,
+            ldap_ciphers=cfg.LDAP_CIPHERS if cfg.LDAP_CIPHERS else "ALL",
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except RuntimeError as exc:
+        log.error(
+            "reports.distribute LDAP resolution failed admin user_id=%s report_id=%s: %s",
+            user.id,
+            id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        )
+
+    log.info(
+        "reports.distribute resolved_count=%d admin user_id=%s report_id=%s",
+        len(webhook_urls),
+        user.id,
+        id,
+    )
+
+    # Deliver to each resolved webhook URL; continue past individual failures
+    # so a single bad URL does not abort the whole fan-out.
+    results: list[DistributeDeliveryResult] = []
+    delivered_count = 0
+
+    for idx, url in enumerate(webhook_urls):
+        try:
+            upstream_status_code, _ = await deliver_report_bundle(
+                data=data,
+                destination_url=url,
+            )
+            results.append(
+                DistributeDeliveryResult(index=idx, upstream_status=upstream_status_code)
+            )
+            delivered_count += 1
+        except (ValueError, RuntimeError) as exc:
+            log.warning(
+                "reports.distribute delivery failed index=%d admin user_id=%s "
+                "report_id=%s error_type=%s",
+                idx,
+                user.id,
+                id,
+                type(exc).__name__,
+            )
+            results.append(DistributeDeliveryResult(index=idx, error=str(exc)))
+
+    log.info(
+        "reports.distribute completed admin user_id=%s report_id=%s "
+        "resolved=%d delivered=%d",
+        user.id,
+        id,
+        len(webhook_urls),
+        delivered_count,
+    )
+
+    return DistributeResponse(
+        resolved_count=len(webhook_urls),
+        delivered_count=delivered_count,
+        results=results,
     )
 
 

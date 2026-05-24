@@ -5,6 +5,7 @@ Kept intentionally self-contained so the report upload flow does not depend
 on the generic StorageProvider abstraction used by the rest of the app.
 """
 
+import asyncio
 import hashlib
 import io
 import ipaddress
@@ -18,6 +19,7 @@ import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from ssl import CERT_NONE, CERT_REQUIRED, PROTOCOL_TLS
 
 import boto3
 import httpx
@@ -25,6 +27,8 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from Crypto.Cipher import AES
 from ecdsa import SigningKey
+from ldap3 import Connection, NONE as LDAP_NONE, Server, Tls
+from ldap3.utils.conv import escape_filter_chars
 
 from open_webui.env import DATA_DIR
 from open_webui.config import (
@@ -565,3 +569,259 @@ def unpack_import_archive(
         import_id,
     )
     return import_id, payloads
+
+
+# ---------------------------------------------------------------------------
+# LDAP audience resolver
+# ---------------------------------------------------------------------------
+
+# Group CN pattern: alphanumeric start, then alphanumeric/hyphen/underscore/dot,
+# with an optional trailing '*' wildcard.  Maximum 254 characters.
+_LDAP_GROUP_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._\-]{0,252}\*?$")
+
+# Allowlisted LDAP attribute names accepted in cc pairs.  Only standard
+# person/inetOrgPerson attributes are allowed; operational or schema attributes
+# are excluded to prevent unintended data exposure.
+_CC_ALLOWED_ATTRS: frozenset[str] = frozenset(
+    {
+        "c",
+        "cn",
+        "department",
+        "departmentNumber",
+        "displayName",
+        "employeeNumber",
+        "employeeType",
+        "givenName",
+        "l",
+        "mail",
+        "manager",
+        "memberOf",
+        "o",
+        "ou",
+        "postalCode",
+        "sn",
+        "st",
+        "telephoneNumber",
+        "title",
+        "uid",
+    }
+)
+
+# cc values: printable ASCII only, 1–512 characters.
+_CC_VALUE_RE = re.compile(r"^[\x20-\x7e]{1,512}$")
+
+# LDAP connection limits to prevent resource exhaustion.
+_LDAP_CONNECT_TIMEOUT = 10   # seconds until TCP connect gives up
+_LDAP_SEARCH_TIMEOUT = 15    # seconds allowed for each search operation
+
+
+def _escape_with_optional_trailing_wildcard(raw: str) -> str:
+    """
+    Escape *raw* for safe embedding in an LDAP filter assertion value.
+
+    A single trailing ``*`` is preserved as an intentional substring wildcard;
+    every other filter-special character is escaped via
+    :func:`ldap3.utils.conv.escape_filter_chars`.
+    """
+    if raw.endswith("*"):
+        return escape_filter_chars(raw[:-1]) + "*"
+    return escape_filter_chars(raw)
+
+
+def _build_ldap_distribute_filter(group: str, cc: list[tuple[str, str]]) -> str:
+    """
+    Build an LDAP search filter combining a group-membership condition and
+    zero or more per-attribute ``cc`` conditions joined with AND.
+
+    The *group* value is embedded as a ``memberOf`` substring match so that
+    both simple CN patterns (``compliance-leads``) and trailing-wildcard
+    patterns (``finance-eu-*``) resolve correctly regardless of whether the
+    LDAP server returns full DNs or bare CNs in the ``memberOf`` attribute.
+
+    Example — ``group="compliance-leads"``,
+    ``cc=[("title","auditor"), ("department","Risk*")]``::
+
+        (&(memberOf=*compliance-leads*)(title=auditor)(department=Risk*))
+    """
+    escaped_group = _escape_with_optional_trailing_wildcard(group)
+    parts: list[str] = [f"(memberOf=*{escaped_group}*)"]
+    for attr, value in cc:
+        parts.append(f"({attr}={_escape_with_optional_trailing_wildcard(value)})")
+    if len(parts) == 1:
+        return parts[0]
+    return "(&" + "".join(parts) + ")"
+
+
+async def resolve_ldap_audience(
+    group: str,
+    cc: list[str],
+    *,
+    ldap_host: str,
+    ldap_port: int,
+    ldap_app_dn: str,
+    ldap_app_password: str,
+    ldap_search_base: str,
+    ldap_use_tls: bool,
+    ldap_ca_cert_file: str,
+    ldap_validate_cert: bool,
+    ldap_ciphers: str,
+) -> list[str]:
+    """
+    Resolve LDAP directory entries matching *group* (and optional *cc* filters)
+    and return the list of ``webhookUrl`` attribute values found.
+
+    Parameters
+    ----------
+    group:
+        Group CN or glob (trailing ``*`` allowed) matched as a ``memberOf``
+        substring filter.  Must satisfy ``_LDAP_GROUP_RE``.
+    cc:
+        Zero or more ``"attr=value"`` strings used as additional AND filter
+        conditions.  Attribute names must appear in ``_CC_ALLOWED_ATTRS``;
+        values may end with ``*`` for substring matching.
+    ldap_host / ldap_port / ldap_app_dn / ldap_app_password:
+        LDAP service credentials (``LDAP_SERVER_HOST``, …).
+    ldap_search_base:
+        Search root DN (``LDAP_SEARCH_BASE``).
+    ldap_use_tls / ldap_ca_cert_file / ldap_validate_cert / ldap_ciphers:
+        TLS parameters (``LDAP_USE_TLS``, …).
+
+    Returns
+    -------
+    list[str]
+        ``webhookUrl`` values extracted from matching entries.  Entries without
+        a ``webhookUrl`` attribute are silently skipped.
+
+    Raises
+    ------
+    ValueError
+        If *group* or any *cc* entry fails input validation.
+    RuntimeError
+        If the LDAP bind or search operation fails.
+    """
+    # -- Input validation ---------------------------------------------------
+    if not _LDAP_GROUP_RE.match(group):
+        raise ValueError(
+            "group must start with an alphanumeric character and contain only "
+            "alphanumeric characters, hyphens, underscores, or dots "
+            "(max 254 chars), with an optional trailing '*'."
+        )
+
+    parsed_cc: list[tuple[str, str]] = []
+    for idx, pair in enumerate(cc):
+        if "=" not in pair:
+            raise ValueError(
+                f"cc[{idx}] must be an 'attr=value' pair (missing '=')."
+            )
+        attr, _, value = pair.partition("=")
+        attr = attr.strip()
+        value = value.strip()
+
+        if attr not in _CC_ALLOWED_ATTRS:
+            raise ValueError(
+                f"cc attribute '{attr}' is not permitted. "
+                f"Allowed attributes: {', '.join(sorted(_CC_ALLOWED_ATTRS))}."
+            )
+        if not _CC_VALUE_RE.match(value):
+            raise ValueError(
+                f"cc[{idx}] value contains non-printable characters or exceeds 512 chars."
+            )
+        parsed_cc.append((attr, value))
+
+    search_filter = _build_ldap_distribute_filter(group, parsed_cc)
+
+    # -- TLS setup (mirrors auths.py pattern) -------------------------------
+    validate = CERT_REQUIRED if ldap_validate_cert else CERT_NONE
+    ciphers = ldap_ciphers if ldap_ciphers else "ALL"
+    try:
+        tls = Tls(
+            validate=validate,
+            version=PROTOCOL_TLS,
+            ca_certs_file=ldap_ca_cert_file if ldap_ca_cert_file else None,
+            ciphers=ciphers,
+        )
+    except Exception as exc:
+        raise RuntimeError("Failed to configure LDAP TLS.") from exc
+
+    server = Server(
+        host=ldap_host,
+        port=ldap_port,
+        get_info=LDAP_NONE,
+        use_ssl=ldap_use_tls,
+        tls=tls,
+        connect_timeout=_LDAP_CONNECT_TIMEOUT,
+    )
+    conn = Connection(
+        server,
+        ldap_app_dn,
+        ldap_app_password,
+        auto_bind="NONE",
+        authentication="SIMPLE" if ldap_app_dn else "ANONYMOUS",
+        receive_timeout=_LDAP_SEARCH_TIMEOUT,
+    )
+
+    # -- Bind + search (synchronous ldap3 wrapped via asyncio.to_thread) ---
+    try:
+        bound = await asyncio.to_thread(conn.bind)
+        if not bound:
+            raise RuntimeError(
+                "LDAP application bind failed; "
+                "verify LDAP_APP_DN / LDAP_APP_PASSWORD configuration."
+            )
+
+        log.info(
+            "resolve_ldap_audience searching search_base=%s cc_count=%d",
+            ldap_search_base,
+            len(parsed_cc),
+        )
+
+        search_ok = await asyncio.to_thread(
+            conn.search,
+            search_base=ldap_search_base,
+            search_filter=search_filter,
+            attributes=["webhookUrl"],
+        )
+
+        if not search_ok:
+            log.info("resolve_ldap_audience search returned no results")
+            return []
+
+        webhook_urls: list[str] = []
+        for entry in conn.entries:
+            try:
+                url_val = entry["webhookUrl"].value
+            except KeyError:
+                continue
+            if url_val is None:
+                continue
+            # The attribute may be multi-valued; normalise to list.
+            if isinstance(url_val, list):
+                for item in url_val:
+                    s = str(item).strip()
+                    if s:
+                        webhook_urls.append(s)
+            else:
+                s = str(url_val).strip()
+                if s:
+                    webhook_urls.append(s)
+
+        log.info(
+            "resolve_ldap_audience resolved webhook_count=%d group=%s",
+            len(webhook_urls),
+            group,
+        )
+        return webhook_urls
+
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        log.error(
+            "resolve_ldap_audience error_type=%s",
+            type(exc).__name__,
+        )
+        raise RuntimeError("LDAP audience resolution failed.") from exc
+    finally:
+        try:
+            await asyncio.to_thread(conn.unbind)
+        except Exception:
+            pass
