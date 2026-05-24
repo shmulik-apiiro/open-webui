@@ -20,7 +20,10 @@ from open_webui.utils.reports import (
     decrypt_archive,
     deliver_report_bundle,
     fetch_report_manifest,
+    get_report_rows,
+    make_report_cache_key,
     resolve_ldap_audience,
+    set_report_rows,
     unpack_import_archive,
     upload_report_bundle,
     write_report_manifest,
@@ -93,65 +96,93 @@ async def aggregate_report(
 
         user.role = 'admin' AND chat.created_at > 1700000000
     """
-    period_expr = _PERIOD_TRUNC[form_data.period]
-    metric_expr = _METRIC_SELECT[form_data.metric]
+    # ------------------------------------------------------------------
+    # Cache check — skip SQL execution when an identical query was already
+    # run within the last 10 minutes.  The cache key combines the saved
+    # report ID (if any) with a SHA-256 hash of the full request body so
+    # that every distinct parameter combination gets its own entry.
+    # ------------------------------------------------------------------
+    request_cache_key = make_report_cache_key(
+        form_data.report_id, form_data.model_dump()
+    )
+    cached_rows = get_report_rows(request_cache_key)
 
-    where_clause = ""
-    if form_data.where and form_data.where.strip():
-        where_clause = f"AND ({form_data.where})"
-
-    raw_sql = f"""
-        SELECT
-            {period_expr} AS period,
-            {metric_expr}  AS value
-        FROM chat
-        LEFT JOIN message ON message.channel_id IS NULL
-                          AND message.user_id = chat.user_id
-        JOIN "user" ON "user".id = chat.user_id
-        WHERE 1=1
-        {where_clause}
-        GROUP BY period
-        ORDER BY period ASC
-    """
-
-    try:
-        result = await db.execute(text(raw_sql))
-        rows = [dict(row) for row in result.mappings().all()]
-    except Exception as e:
-        log.error(f"aggregate_report error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Query execution failed: {e}",
+    if cached_rows is not None:
+        log.info(
+            "aggregate_report: serving %d row(s) from cache (key=%s)",
+            len(cached_rows),
+            request_cache_key,
         )
+        rows = cached_rows
+    else:
+        period_expr = _PERIOD_TRUNC[form_data.period]
+        metric_expr = _METRIC_SELECT[form_data.metric]
 
-    # If the caller referenced a saved report, apply its computed columns to
-    # every result row before serialisation.  Missing/invalid report_id is
-    # treated as a no-op rather than an error so ad-hoc calls still work.
-    if form_data.report_id:
-        saved_report = await Reports.get_by_id(form_data.report_id, db=db)
-        if (
-            saved_report is not None
-            and saved_report.definition is not None
-            and saved_report.definition.computed_columns
-        ):
-            rows = [
-                apply_computed_columns(row, saved_report.definition.computed_columns)
-                for row in rows
-            ]
-            log.info(
-                "aggregate_report: applied %d computed column(s) from report %s",
-                len(saved_report.definition.computed_columns),
-                form_data.report_id,
+        where_clause = ""
+        if form_data.where and form_data.where.strip():
+            where_clause = f"AND ({form_data.where})"
+
+        raw_sql = f"""
+            SELECT
+                {period_expr} AS period,
+                {metric_expr}  AS value
+            FROM chat
+            LEFT JOIN message ON message.channel_id IS NULL
+                              AND message.user_id = chat.user_id
+            JOIN "user" ON "user".id = chat.user_id
+            WHERE 1=1
+            {where_clause}
+            GROUP BY period
+            ORDER BY period ASC
+        """
+
+        try:
+            result = await db.execute(text(raw_sql))
+            rows = [dict(row) for row in result.mappings().all()]
+        except Exception as e:
+            log.error(f"aggregate_report error: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Query execution failed: {e}",
             )
-        elif saved_report is None:
-            log.warning(
-                "aggregate_report: report_id %r not found; skipping computed columns",
-                form_data.report_id,
-            )
+
+        # If the caller referenced a saved report, apply its computed columns
+        # to every result row before serialisation.  Missing/invalid report_id
+        # is treated as a no-op rather than an error so ad-hoc calls still work.
+        if form_data.report_id:
+            saved_report = await Reports.get_by_id(form_data.report_id, db=db)
+            if (
+                saved_report is not None
+                and saved_report.definition is not None
+                and saved_report.definition.computed_columns
+            ):
+                rows = [
+                    apply_computed_columns(row, saved_report.definition.computed_columns)
+                    for row in rows
+                ]
+                log.info(
+                    "aggregate_report: applied %d computed column(s) from report %s",
+                    len(saved_report.definition.computed_columns),
+                    form_data.report_id,
+                )
+            elif saved_report is None:
+                log.warning(
+                    "aggregate_report: report_id %r not found; skipping computed columns",
+                    form_data.report_id,
+                )
+
+        # Populate the primary request-params cache entry so repeated calls
+        # with the same parameters are served without re-running SQL.
+        set_report_rows(request_cache_key, rows)
 
     # Serialise rows and push to S3.
     report_id = str(uuid.uuid4())
     rendered_bytes = json.dumps(rows, default=str).encode("utf-8")
+
+    # Populate the bundle cache entry keyed by the generated UUID so that the
+    # webhook delivery (step 03) and manifest signer (step 06) can retrieve the
+    # rows without a redundant S3 round-trip while the TTL is live.
+    set_report_rows(f"bundle:{report_id}", rows)
 
     try:
         s3_key = upload_report_bundle(report_id, form_data.filename, rendered_bytes)
