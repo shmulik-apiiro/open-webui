@@ -1,8 +1,10 @@
 import asyncio
 import logging
 
+import aiohttp
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.models.automations import (
@@ -168,6 +170,67 @@ async def create_new_automation(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
+        )
+
+    await check_automation_limits(request, user, form_data.data.rrule, db, is_create=True)
+
+    tz = user.timezone
+    automation = await Automations.insert(user.id, form_data, next_run_ns(form_data.data.rrule, tz=tz), db=db)
+    return await enrich_automation(automation, db, tz=tz)
+
+
+############################
+# ImportAutomation
+############################
+
+
+class AutomationImportForm(BaseModel):
+    url: str
+    name: Optional[str] = None
+
+
+@router.post('/import', response_model=AutomationResponse)
+async def import_automation(
+    request: Request,
+    form_body: AutomationImportForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    await check_automations_permission(request, user)
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(form_body.url) as resp:
+                if resp.status != 200:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f'Failed to fetch automation template: HTTP {resp.status}',
+                    )
+                payload = await resp.json(content_type=None)
+    except aiohttp.ClientError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'Could not download automation template: {exc}',
+        )
+
+    try:
+        form_data = AutomationForm(**payload)
+    except (ValidationError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'Invalid automation template: {exc}',
+        )
+
+    if form_body.name:
+        form_data.name = form_body.name
+
+    try:
+        validate_rrule(form_data.data.rrule, tz=user.timezone)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
         )
 
     await check_automation_limits(request, user, form_data.data.rrule, db, is_create=True)
