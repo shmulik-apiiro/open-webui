@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -13,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.config import EXPORT_DIR
 from open_webui.internal.db import get_async_session
-from open_webui.models.reports import ComputedColumnDef, ReportForm, ReportModel, Reports
+from open_webui.models.reports import AlertRegistration, ComputedColumnDef, ReportForm, ReportModel, Reports
 from open_webui.models.users import UserModel
 from open_webui.utils.auth import get_admin_user
 from open_webui.utils.rate_limit import RateLimiter
@@ -22,6 +23,7 @@ from open_webui.utils.reports import (
     cache_aggregate_result,
     compute_request_body_hash,
     deliver_report_bundle,
+    dispatch_report_alerts,
     evaluate_computed_columns,
     fetch_report_bundle,
     get_cached_by_body,
@@ -71,6 +73,13 @@ _manifest_rate_limiter = RateLimiter(
 _distribute_rate_limiter = RateLimiter(
     redis_client=get_redis_client(),
     limit=5,
+    window=60,
+)
+
+# Rate-limit alert registrations to 20 per minute per admin user.
+_alerts_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(),
+    limit=20,
     window=60,
 )
 
@@ -226,6 +235,9 @@ class AggregateRequest(BaseModel):
     filename: str
     where: Optional[str] = None
     computed_columns: list[ComputedColumnDef] = []
+    # Optional: reference a stored report by UUID.  When provided the aggregate
+    # finalisation path fires any alerts registered on that report.
+    report_id: Optional[str] = None
 
     @field_validator("metric")
     @classmethod
@@ -254,6 +266,15 @@ class AggregateRequest(BaseModel):
                 "alphanumeric characters, hyphens, underscores, or dots (max 255 chars). "
                 "Path separators and traversal sequences are not allowed."
             )
+        return v
+
+    @field_validator("report_id")
+    @classmethod
+    def validate_report_id_field(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        if not _REPORT_ID_RE.match(v):
+            raise ValueError("report_id must be a valid UUID.")
         return v
 
 
@@ -365,6 +386,11 @@ class DistributeResponse(BaseModel):
     resolved_count: int
     delivered_count: int
     results: list[DistributeDeliveryResult]
+
+
+class AlertResponse(BaseModel):
+    report_id: str
+    alert_count: int
 
 
 ####################
@@ -646,6 +672,22 @@ async def aggregate(
         manifest=manifest,
         redis_client=redis_client,
     )
+
+    # Fire any alerts registered on the linked stored report.  The lookup and
+    # dispatch are both non-blocking so they do not delay the HTTP response.
+    if body.report_id:
+        alert_report = await Reports.get_by_id(body.report_id)
+        if alert_report is not None and alert_report.owner_id == user.id:
+            alerts = (alert_report.definition or {}).get("alerts", [])
+            if alerts:
+                asyncio.create_task(
+                    dispatch_report_alerts(
+                        alerts=alerts,
+                        report_name=alert_report.name,
+                        row_count=len(rows),
+                        generated_at=manifest["generated_at"],
+                    )
+                )
 
     return AggregateResponse(metric=body.metric, period=body.period, rows=rows, s3_key=s3_key)
 
@@ -1128,3 +1170,96 @@ async def get_report_manifest(
         id,
     )
     return manifest
+
+
+####################
+# POST /{id}/alerts
+####################
+
+
+@router.post(
+    "/{id}/alerts",
+    response_model=AlertResponse,
+    summary="Register a chat-channel webhook alert for a report (admin only)",
+)
+async def register_report_alert(
+    id: str,
+    body: AlertRegistration,
+    user: UserModel = Depends(get_admin_user),
+) -> AlertResponse:
+    """
+    Append a chat-channel webhook alert to ``report.definition.alerts``.
+
+    The alert fires every time the report's aggregate finalization path
+    completes (i.e. ``POST /aggregate`` with ``report_id`` set to this report's
+    UUID).  The *template* is rendered with ``{report_name}``, ``{row_count}``,
+    and ``{generated_at}`` and POSTed as ``{"text": <rendered>}`` to
+    ``channel_url``.
+    """
+    if _alerts_rate_limiter.is_limited(f"alerts:{user.id}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many alert registration requests. Please wait before retrying.",
+        )
+
+    if not _REPORT_ID_RE.match(id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="report_id must be a valid UUID.",
+        )
+
+    log.info(
+        "reports.register_alert called admin user_id=%s report_id=%s",
+        user.id,
+        id,
+    )
+
+    # Object-level authorization: the calling admin must own this report.
+    report = await Reports.get_by_id(id)
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not found.",
+        )
+    if report.owner_id != user.id:
+        log.warning(
+            "reports.register_alert authorization denied user_id=%s report_id=%s owner_id=%s",
+            user.id,
+            id,
+            report.owner_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to register alerts for this report.",
+        )
+
+    # Deserialise existing alerts and append the new registration.
+    existing_raw = (report.definition or {}).get("alerts", [])
+    existing: list[AlertRegistration] = []
+    for item in existing_raw:
+        try:
+            existing.append(AlertRegistration.model_validate(item))
+        except Exception:
+            # Skip malformed entries rather than blocking new registrations.
+            log.warning(
+                "reports.register_alert skipping malformed existing alert report_id=%s",
+                id,
+            )
+    existing.append(body)
+
+    updated = await Reports.update_alerts(id, existing)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist alert registration.",
+        )
+
+    alert_count = len(existing)
+    log.info(
+        "reports.register_alert completed admin user_id=%s report_id=%s alert_count=%d",
+        user.id,
+        id,
+        alert_count,
+    )
+
+    return AlertResponse(report_id=id, alert_count=alert_count)

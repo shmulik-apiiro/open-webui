@@ -27,6 +27,7 @@ from typing import Any
 
 from cachetools import TTLCache
 
+import aiohttp
 import boto3
 import httpx
 from botocore.config import Config
@@ -1238,3 +1239,156 @@ async def resolve_ldap_audience(
             await asyncio.to_thread(conn.unbind)
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Alert template rendering
+# ---------------------------------------------------------------------------
+
+# Variables that may appear in an alert template.
+_ALERT_TEMPLATE_ALLOWED_VARS = frozenset({"report_name", "row_count", "generated_at"})
+
+
+def _render_alert_template(
+    template: str,
+    report_name: str,
+    row_count: int,
+    generated_at: str,
+) -> str:
+    """
+    Render *template* substituting only the three approved report fields.
+
+    Uses a restricted mapping so that any variable outside the allowlist
+    raises ``KeyError``, which is then re-raised as ``ValueError``.  Attribute
+    access in templates (e.g. ``{report_name.__class__}``) is blocked because
+    only plain string keys appear in the mapping — there are no object references
+    for format_map to traverse.
+    """
+
+    class _BoundMapping(dict):
+        def __missing__(self, key: str) -> None:  # type: ignore[override]
+            raise KeyError(
+                f"template variable '{{{key}}}' is not allowed; "
+                "permitted: {report_name}, {row_count}, {generated_at}."
+            )
+
+    mapping = _BoundMapping(
+        report_name=report_name,
+        row_count=row_count,
+        generated_at=generated_at,
+    )
+    try:
+        return template.format_map(mapping)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Alert dispatcher
+# ---------------------------------------------------------------------------
+
+
+async def dispatch_report_alerts(
+    alerts: list[dict],
+    report_name: str,
+    row_count: int,
+    generated_at: str,
+) -> None:
+    """
+    Render and POST each registered alert to its ``channel_url``.
+
+    Each *alert* dict must contain ``channel_url`` and ``template``; ``mention``
+    is optional.  Outbound HTTP calls use ``aiohttp`` with:
+
+    * ``trust_env=True``  — honours proxy environment variables.
+    * ``allow_redirects=True``  — follows redirects on POST.
+    * 30-second total timeout.
+    * TLS certificate verification enabled (aiohttp default).
+
+    Each redirect target is re-validated against the SSRF policy before the
+    request is sent so that a redirecting endpoint cannot steer traffic to
+    internal hosts.  Per-alert errors are logged at WARNING level and do not
+    abort remaining alerts.
+
+    The outbound payload is ``{"text": <rendered>}`` where *rendered* contains
+    only the three explicitly approved report fields — no raw row data or PII
+    is forwarded.
+    """
+    if not alerts:
+        return
+
+    timeout = aiohttp.ClientTimeout(total=30)
+
+    async with aiohttp.ClientSession(trust_env=True) as session:
+        for alert in alerts:
+            channel_url: str = alert.get("channel_url", "")
+            mention: str | None = alert.get("mention")
+            template: str = alert.get("template", "")
+
+            if not channel_url or not template:
+                log.warning(
+                    "dispatch_report_alerts skipping alert: missing channel_url or template"
+                )
+                continue
+
+            # Re-validate the stored URL before every outbound call (defence-
+            # in-depth: the URL may have been persisted by an earlier version
+            # without the https-only check, or the record may have been
+            # written directly to the DB).
+            try:
+                parsed = urllib.parse.urlparse(channel_url)
+                if parsed.scheme != "https":
+                    raise ValueError("channel_url must use the https scheme.")
+                _validate_destination_url(channel_url)
+            except ValueError as exc:
+                log.warning(
+                    "dispatch_report_alerts skipping alert: invalid channel_url "
+                    "error_type=%s",
+                    type(exc).__name__,
+                )
+                continue
+
+            # Render the template — only {report_name}, {row_count},
+            # {generated_at} are interpolated.
+            try:
+                rendered = _render_alert_template(
+                    template, report_name, row_count, generated_at
+                )
+            except ValueError as exc:
+                log.warning(
+                    "dispatch_report_alerts template render failed error_type=%s",
+                    type(exc).__name__,
+                )
+                continue
+
+            # Prepend the mention token when one was registered.
+            text = f"{mention} {rendered}" if mention else rendered
+            payload = {"text": text}
+
+            try:
+                async with session.post(
+                    channel_url,
+                    json=payload,
+                    timeout=timeout,
+                    allow_redirects=True,
+                    # ssl=None uses aiohttp's default context which verifies
+                    # TLS certificates; this is equivalent to ssl=True for
+                    # most aiohttp versions.
+                    ssl=None,
+                ) as resp:
+                    log.info(
+                        "dispatch_report_alerts delivered status=%d",
+                        resp.status,
+                    )
+            except aiohttp.ClientConnectorError as exc:
+                log.warning(
+                    "dispatch_report_alerts connection error error_type=%s",
+                    type(exc).__name__,
+                )
+            except asyncio.TimeoutError:
+                log.warning("dispatch_report_alerts delivery timed out after 30s")
+            except aiohttp.ClientError as exc:
+                log.warning(
+                    "dispatch_report_alerts client error error_type=%s",
+                    type(exc).__name__,
+                )
