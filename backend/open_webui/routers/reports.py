@@ -1,5 +1,7 @@
+import json
 import logging
 import re
+import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -11,6 +13,7 @@ from open_webui.internal.db import get_async_session
 from open_webui.models.reports import ReportForm, ReportModel, Reports
 from open_webui.models.users import UserModel
 from open_webui.utils.auth import get_admin_user
+from open_webui.utils.reports import upload_report_bundle
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -146,9 +149,16 @@ def _parse_where(where: str) -> tuple[str, dict]:
 ####################
 
 
+# Only alphanumeric characters, hyphens, underscores, and dots are permitted in
+# caller-supplied filenames.  The name must start with an alphanumeric character
+# so it cannot be confused with a hidden file or a relative-path component.
+_SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._\-]{0,254}$")
+
+
 class AggregateRequest(BaseModel):
     metric: str
     period: str
+    filename: str
     where: Optional[str] = None
 
     @field_validator("metric")
@@ -169,6 +179,17 @@ class AggregateRequest(BaseModel):
             )
         return v
 
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, v: str) -> str:
+        if not _SAFE_FILENAME_RE.match(v) or ".." in v or "/" in v or "\\" in v:
+            raise ValueError(
+                "filename must start with an alphanumeric character and contain only "
+                "alphanumeric characters, hyphens, underscores, or dots (max 255 chars). "
+                "Path separators and traversal sequences are not allowed."
+            )
+        return v
+
 
 class AggregateRow(BaseModel):
     period_start: int
@@ -179,6 +200,7 @@ class AggregateResponse(BaseModel):
     metric: str
     period: str
     rows: list[AggregateRow]
+    s3_key: str
 
 
 class ListResponse(BaseModel):
@@ -264,7 +286,30 @@ async def aggregate(
         body.period,
         len(rows),
     )
-    return AggregateResponse(metric=body.metric, period=body.period, rows=rows)
+
+    # Serialise rows to compact JSON bytes and push to S3.
+    payload = {
+        "metric": body.metric,
+        "period": body.period,
+        "rows": [r.model_dump() for r in rows],
+    }
+    data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    report_id = str(uuid.uuid4())
+    try:
+        s3_key = upload_report_bundle(report_id, body.filename, data)
+    except (ValueError, RuntimeError) as exc:
+        log.error(
+            "reports.aggregate S3 upload failed for admin user_id=%s: %s",
+            user.id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Report upload failed.",
+        )
+
+    return AggregateResponse(metric=body.metric, period=body.period, rows=rows, s3_key=s3_key)
 
 
 ####################
