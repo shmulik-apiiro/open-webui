@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from open_webui.internal.db import get_async_session
 from open_webui.models.reports import ReportForm, ReportModel, Reports
 from open_webui.utils.auth import get_admin_user
-from open_webui.utils.reports import upload_report_bundle
+from open_webui.utils.reports import deliver_report_bundle, upload_report_bundle
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +122,56 @@ async def aggregate_report(
         )
 
     return {"rows": rows, "s3_key": s3_key}
+
+
+####################
+# POST /{id}/deliver
+####################
+
+
+class DeliverRequest(BaseModel):
+    destination_url: str
+
+
+class DeliverResponse(BaseModel):
+    status_code: int
+    body: str
+
+
+@router.post("/{id}/deliver", response_model=DeliverResponse)
+async def deliver_report(
+    id: str,
+    form_data: DeliverRequest,
+    user=Depends(get_admin_user),
+):
+    """POST the S3-stored JSON bundle for *id* to an external ``destination_url``.
+
+    The bundle is fetched from S3 (using the same key path that
+    ``POST /aggregate`` created) and forwarded verbatim as
+    ``application/json`` to ``destination_url``.  Useful for pushing reports
+    into internal dashboards, n8n workflows, or Slack relay bots.
+
+    The call follows redirects and waits up to 30 seconds for the upstream
+    endpoint to respond.
+
+    Returns the upstream HTTP status code and the first 4 KiB of its response
+    body so the admin can verify what their endpoint returned.
+    """
+    try:
+        result = await deliver_report_bundle(id, form_data.destination_url)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
+    except Exception as exc:
+        log.error("deliver_report error for report %s: %s", id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Delivery failed: {exc}",
+        )
+
+    return result
 
 
 ####################
