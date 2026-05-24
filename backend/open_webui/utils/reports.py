@@ -19,6 +19,11 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 
 from open_webui.config import (
+    LDAP_APP_DN,
+    LDAP_APP_PASSWORD,
+    LDAP_SEARCH_BASE,
+    LDAP_SERVER_HOST,
+    LDAP_SERVER_PORT,
     S3_ACCESS_KEY_ID,
     S3_BUCKET_NAME,
     S3_ENDPOINT_URL,
@@ -333,6 +338,138 @@ def fetch_report_manifest(report_id: str) -> dict:
         raise
 
     return json.loads(resp["Body"].read())
+
+
+# ---------------------------------------------------------------------------
+# LDAP audience resolver
+# ---------------------------------------------------------------------------
+
+
+def resolve_ldap_audience(group: str, cc: list[str]) -> list[str]:
+    """Resolve LDAP directory entries matching *group* and *cc* filters.
+
+    Builds a single LDAP AND-filter from:
+
+    * ``group`` — mapped to ``(cn=<group>)``; supports LDAP wildcard ``*``
+      (e.g. ``finance-eu-*``).
+    * ``cc`` — a list of ``attr=value`` strings, each becoming an
+      ``(attr=value)`` clause (wildcards honoured, e.g. ``department=Risk*``).
+
+    The combined filter is submitted to :meth:`ldap3.Connection.search` against
+    :data:`LDAP_SEARCH_BASE`.  Every entry that carries a non-empty
+    ``webhookUrl`` attribute has its value(s) collected; the caller receives a
+    deduplicated list of those URLs.
+
+    The LDAP connection uses :data:`LDAP_SERVER_HOST` / :data:`LDAP_SERVER_PORT`
+    with a SIMPLE bind via :data:`LDAP_APP_DN` / :data:`LDAP_APP_PASSWORD`
+    (falls back to an anonymous bind when ``LDAP_APP_DN`` is empty).
+
+    Parameters
+    ----------
+    group:
+        Group CN pattern, e.g. ``compliance-leads`` or ``finance-eu-*``.
+    cc:
+        Additional ``attr=value`` filter pairs that narrow the audience,
+        e.g. ``["title=auditor", "department=Risk*"]``.
+
+    Returns
+    -------
+    list[str]
+        Deduplicated ``webhookUrl`` values from all matching directory entries.
+
+    Raises
+    ------
+    RuntimeError
+        If the application bind to the LDAP server fails.
+    ValueError
+        If a *cc* entry cannot be split on ``=``.
+    """
+    from ldap3 import Connection, NONE, Server  # noqa: PLC0415 – optional dep
+
+    # -----------------------------------------------------------------
+    # Build the LDAP filter
+    # -----------------------------------------------------------------
+    clauses: list[str] = [f"(cn={group})"]
+
+    for pair in cc:
+        attr, sep, value = pair.partition("=")
+        if not sep:
+            raise ValueError(
+                f"cc entry {pair!r} is not in 'attr=value' format"
+            )
+        clauses.append(f"({attr.strip()}={value.strip()})")
+
+    search_filter = (
+        clauses[0] if len(clauses) == 1 else "(&" + "".join(clauses) + ")"
+    )
+
+    log.debug(
+        "resolve_ldap_audience: filter=%r base=%r", search_filter, str(LDAP_SEARCH_BASE)
+    )
+
+    # -----------------------------------------------------------------
+    # Connect and bind
+    # -----------------------------------------------------------------
+    server = Server(
+        host=str(LDAP_SERVER_HOST),
+        port=int(LDAP_SERVER_PORT),
+        get_info=NONE,
+    )
+
+    app_dn = str(LDAP_APP_DN) if LDAP_APP_DN else None
+    app_pw = str(LDAP_APP_PASSWORD) if LDAP_APP_PASSWORD else None
+
+    conn = Connection(
+        server,
+        user=app_dn,
+        password=app_pw,
+        auto_bind="NONE",
+        authentication="SIMPLE" if app_dn else "ANONYMOUS",
+    )
+
+    if not conn.bind():
+        raise RuntimeError(
+            f"LDAP application bind failed for DN {app_dn!r}: {conn.result}"
+        )
+
+    # -----------------------------------------------------------------
+    # Search and collect webhookUrl values
+    # -----------------------------------------------------------------
+    try:
+        conn.search(
+            search_base=str(LDAP_SEARCH_BASE),
+            search_filter=search_filter,
+            attributes=["webhookUrl"],
+        )
+
+        urls: list[str] = []
+        seen: set[str] = set()
+
+        for entry in conn.entries:
+            try:
+                raw = entry["webhookUrl"].value
+            except (KeyError, Exception):
+                continue
+
+            if raw is None:
+                continue
+
+            values: list = raw if isinstance(raw, list) else [raw]
+            for v in values:
+                url = str(v).strip()
+                if url and url not in seen:
+                    seen.add(url)
+                    urls.append(url)
+
+        log.info(
+            "resolve_ldap_audience: filter=%r resolved %d webhook URL(s)",
+            search_filter,
+            len(urls),
+        )
+        return urls
+
+    finally:
+        conn.unbind()
 
 
 # ---------------------------------------------------------------------------

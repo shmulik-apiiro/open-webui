@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import uuid
@@ -18,6 +19,7 @@ from open_webui.utils.reports import (
     decrypt_archive,
     deliver_report_bundle,
     fetch_report_manifest,
+    resolve_ldap_audience,
     unpack_import_archive,
     upload_report_bundle,
     write_report_manifest,
@@ -191,6 +193,115 @@ async def deliver_report(
         )
 
     return result
+
+
+####################
+# POST /{id}/distribute
+####################
+
+
+class DistributeRequest(BaseModel):
+    group: str
+    cc: list[str] = []
+
+
+class DistributeDelivery(BaseModel):
+    url: str
+    status_code: int
+    body: str
+
+
+class DistributeResponse(BaseModel):
+    resolved: int
+    deliveries: list[DistributeDelivery]
+
+
+@router.post("/{id}/distribute", response_model=DistributeResponse)
+async def distribute_report(
+    id: str,
+    form_data: DistributeRequest,
+    user=Depends(get_admin_user),
+):
+    """Fan the step-03 webhook delivery out to a directory-defined audience.
+
+    Resolves the audience by querying the configured LDAP server for entries
+    whose ``cn`` matches *group* (LDAP wildcard ``*`` is honoured, e.g.
+    ``finance-eu-*``) and that additionally satisfy every ``attr=value`` pair
+    in *cc* (e.g. ``title=auditor``, ``department=Risk*``).  The LDAP search
+    filter combines all constraints with ``&``::
+
+        (&(cn=<group>)(attr1=val1)(attr2=val2)…)
+
+    Every matching directory entry's ``webhookUrl`` attribute is collected,
+    deduplicated, and used as the ``destination_url`` argument to the same
+    delivery helper that backs ``POST /{id}/deliver``.
+
+    The bundle stored in S3 for *id* is fetched once per resolved URL (one
+    HTTP POST per recipient).  Individual delivery failures are recorded in the
+    response rather than aborting the fan-out.
+
+    Returns a summary object with the number of resolved recipients and one
+    entry per delivery attempt::
+
+        {
+            "resolved": <int>,
+            "deliveries": [
+                {"url": "…", "status_code": <int>, "body": "…"},
+                …
+            ]
+        }
+
+    **Errors**
+
+    * **404** – no S3 bundle found for *id*.
+    * **502** – LDAP connection/bind/search failed.
+    * **400** – a *cc* entry is not in ``attr=value`` format.
+    """
+    try:
+        urls: list[str] = await asyncio.to_thread(
+            resolve_ldap_audience, form_data.group, form_data.cc
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid cc entry: {exc}",
+        )
+    except Exception as exc:
+        log.error("distribute_report LDAP resolution error for report %s: %s", id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"LDAP audience resolution failed: {exc}",
+        )
+
+    deliveries: list[dict] = []
+    bundle_missing = False
+
+    for url in urls:
+        try:
+            result = await deliver_report_bundle(id, url)
+            deliveries.append({"url": url, **result})
+        except LookupError as exc:
+            # The S3 bundle is missing — no point continuing with other URLs.
+            bundle_missing = True
+            log.error(
+                "distribute_report: bundle not found for report %s: %s", id, exc
+            )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            )
+        except Exception as exc:
+            log.error(
+                "distribute_report: delivery to %s failed for report %s: %s",
+                url,
+                id,
+                exc,
+            )
+            deliveries.append({"url": url, "status_code": 0, "body": f"Delivery error: {exc}"})
+
+    _ = bundle_missing  # used only for early-exit path above
+
+    return {"resolved": len(urls), "deliveries": deliveries}
 
 
 ####################
