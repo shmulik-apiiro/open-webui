@@ -13,10 +13,24 @@ from open_webui.internal.db import get_async_session
 from open_webui.models.reports import ReportForm, ReportModel, Reports
 from open_webui.models.users import UserModel
 from open_webui.utils.auth import get_admin_user
-from open_webui.utils.reports import upload_report_bundle
+from open_webui.utils.rate_limit import RateLimiter
+from open_webui.utils.redis import get_redis_client
+from open_webui.utils.reports import (
+    deliver_report_bundle,
+    fetch_report_bundle,
+    upload_report_bundle,
+)
 
 router = APIRouter()
 log = logging.getLogger(__name__)
+
+# Rate-limit deliver calls to 10 per minute per admin user.
+# Falls back to in-process memory when Redis is unavailable.
+_deliver_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(),
+    limit=10,
+    window=60,
+)
 
 ####################
 # Allowlists
@@ -209,6 +223,34 @@ class ListResponse(BaseModel):
     page_size: int
 
 
+class DeliverRequest(BaseModel):
+    destination_url: str
+    filename: str
+
+    @field_validator("destination_url")
+    @classmethod
+    def validate_destination_url(cls, v: str) -> str:
+        if not v.startswith(("http://", "https://")):
+            raise ValueError("destination_url must begin with http:// or https://")
+        return v
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename_field(cls, v: str) -> str:
+        if not _SAFE_FILENAME_RE.match(v) or ".." in v or "/" in v or "\\" in v:
+            raise ValueError(
+                "filename must start with an alphanumeric character and contain only "
+                "alphanumeric characters, hyphens, underscores, or dots (max 255 chars). "
+                "Path separators and traversal sequences are not allowed."
+            )
+        return v
+
+
+class DeliverResponse(BaseModel):
+    upstream_status: int
+    upstream_body: str
+
+
 ####################
 # POST /aggregate
 ####################
@@ -342,3 +384,107 @@ async def list_reports(
     )
 
     return ListResponse(reports=items, page=page, page_size=page_size)
+
+
+####################
+# POST /{id}/deliver
+####################
+
+
+@router.post(
+    "/{id}/deliver",
+    response_model=DeliverResponse,
+    summary="Deliver a report bundle to an external URL (admin only)",
+)
+async def deliver_report(
+    id: str,
+    body: DeliverRequest,
+    user: UserModel = Depends(get_admin_user),
+) -> DeliverResponse:
+    # Rate-limit per admin user to prevent abuse of the outbound network call.
+    if _deliver_rate_limiter.is_limited(f"deliver:{user.id}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many delivery requests. Please wait before retrying.",
+        )
+
+    log.info(
+        "reports.deliver called admin user_id=%s report_id=%s",
+        user.id,
+        id,
+    )
+
+    # Object-level authorization: the calling admin must own this report.
+    report = await Reports.get_by_id(id)
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not found.",
+        )
+    if report.owner_id != user.id:
+        log.warning(
+            "reports.deliver authorization denied user_id=%s report_id=%s owner_id=%s",
+            user.id,
+            id,
+            report.owner_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to deliver this report.",
+        )
+
+    # Fetch the bundle from S3.
+    try:
+        data = fetch_report_bundle(report_id=id, filename=body.filename)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report bundle not found in S3.",
+        )
+    except (ValueError, RuntimeError) as exc:
+        log.error(
+            "reports.deliver S3 fetch failed admin user_id=%s report_id=%s: %s",
+            user.id,
+            id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to retrieve report bundle.",
+        )
+
+    # Deliver the bundle to the caller-supplied destination.
+    try:
+        upstream_status, upstream_body = await deliver_report_bundle(
+            data=data,
+            destination_url=body.destination_url,
+        )
+    except ValueError as exc:
+        # SSRF validation failure — 400 so the admin sees the reason.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except RuntimeError as exc:
+        log.error(
+            "reports.deliver outbound failed admin user_id=%s report_id=%s: %s",
+            user.id,
+            id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        )
+
+    log.info(
+        "reports.deliver completed admin user_id=%s report_id=%s upstream_status=%d",
+        user.id,
+        id,
+        upstream_status,
+    )
+
+    return DeliverResponse(
+        upstream_status=upstream_status,
+        upstream_body=upstream_body.decode("utf-8", errors="replace"),
+    )
