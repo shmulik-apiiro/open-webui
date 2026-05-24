@@ -1,8 +1,13 @@
 import asyncio
+import ipaddress
 import logging
 
 from typing import Optional
+from urllib.parse import urlparse
+
+import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.models.automations import (
@@ -23,14 +28,19 @@ from open_webui.utils.automations import (
 )
 from open_webui.utils.auth import get_verified_user, get_admin_user
 from open_webui.utils.access_control import has_permission
+from open_webui.utils.rate_limit import RateLimiter
+from open_webui.utils.redis import get_redis_client
 from open_webui.internal.db import get_async_session
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL
 
 log = logging.getLogger(__name__)
 
 router = APIRouter()
 
 PAGE_ITEM_COUNT = 30
+
+import_rate_limiter = RateLimiter(redis_client=get_redis_client(), limit=20, window=60)
 
 
 ############################
@@ -174,6 +184,108 @@ async def create_new_automation(
 
     tz = user.timezone
     automation = await Automations.insert(user.id, form_data, next_run_ns(form_data.data.rrule, tz=tz), db=db)
+    return await enrich_automation(automation, db, tz=tz)
+
+
+############################
+# ImportAutomation
+############################
+
+
+class AutomationImportForm(BaseModel):
+    url: str
+    name: Optional[str] = None
+
+
+def _validate_import_url(url: str) -> None:
+    """Reject non-http(s) schemes and private/loopback IP literals (SSRF guard)."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid URL')
+    if parsed.scheme not in ('http', 'https'):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='URL must use http or https',
+        )
+    hostname = parsed.hostname
+    if not hostname:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid URL')
+    try:
+        addr = ipaddress.ip_address(hostname)
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail='URL must point to a public host',
+            )
+    except ValueError:
+        pass  # domain name — allowed
+
+
+@router.post('/import', response_model=AutomationResponse)
+async def import_automation(
+    request: Request,
+    form_data: AutomationImportForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    await check_automations_permission(request, user)
+
+    _validate_import_url(form_data.url)
+
+    if import_rate_limiter.is_limited(user.id):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
+        )
+
+    timeout = aiohttp.ClientTimeout(connect=5, sock_read=10)
+    try:
+        async with aiohttp.ClientSession(trust_env=True) as session:
+            async with session.get(
+                form_data.url,
+                timeout=timeout,
+                ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            ) as resp:
+                if resp.status != 200:
+                    log.warning('Import fetch returned HTTP %d', resp.status)
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f'Failed to fetch automation template: HTTP {resp.status}',
+                    )
+                raw = await resp.json(content_type=None)
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.warning('Failed to fetch automation template: %s', type(e).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Failed to fetch automation template',
+        )
+
+    try:
+        automation_form = AutomationForm.model_validate(raw)
+    except Exception as e:
+        log.warning('Invalid automation template schema: %s', type(e).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='Downloaded content is not a valid automation template',
+        )
+
+    if form_data.name:
+        automation_form = automation_form.model_copy(update={'name': form_data.name})
+
+    try:
+        validate_rrule(automation_form.data.rrule, tz=user.timezone)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+    await check_automation_limits(request, user, automation_form.data.rrule, db, is_create=True)
+
+    tz = user.timezone
+    automation = await Automations.insert(
+        user.id, automation_form, next_run_ns(automation_form.data.rrule, tz=tz), db=db
+    )
     return await enrich_automation(automation, db, tz=tz)
 
 
