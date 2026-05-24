@@ -2,11 +2,18 @@
 Utility helpers for the reports pipeline.
 """
 
+import io
+import json
 import logging
+import os
+import tarfile
+from pathlib import Path
 from typing import Any
 
 import boto3
 import httpx
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
 
 from open_webui.config import (
     S3_ACCESS_KEY_ID,
@@ -157,3 +164,115 @@ async def deliver_report_bundle(report_id: str, destination_url: str) -> dict:
         upstream.status_code,
     )
     return {"status_code": upstream.status_code, "body": body_preview}
+
+
+# ---------------------------------------------------------------------------
+# Import helpers
+# ---------------------------------------------------------------------------
+
+
+def decrypt_archive(encrypted_bytes: bytes, key_hex: str) -> bytes:
+    """Decrypt AES-CBC encrypted bytes and return the plaintext.
+
+    The first 16 bytes of *encrypted_bytes* are expected to be the IV
+    (prepended by the sender); the remainder is the PKCS-7-padded
+    ciphertext.  *key_hex* is the symmetric key expressed as a hex string
+    (32, 48, or 64 hex characters → AES-128/192/256).
+
+    Parameters
+    ----------
+    encrypted_bytes:
+        Raw encrypted payload as uploaded by the admin (IV + ciphertext).
+    key_hex:
+        Hex-encoded AES key supplied via the ``key`` form field.
+
+    Returns
+    -------
+    bytes
+        Decrypted plaintext (the inner ``.tar.gz`` bytes).
+
+    Raises
+    ------
+    ValueError
+        If the key length is invalid or padding is malformed.
+    """
+    try:
+        key = bytes.fromhex(key_hex)
+    except ValueError as exc:
+        raise ValueError(f"key must be a hex string: {exc}") from exc
+
+    if len(key) not in (16, 24, 32):
+        raise ValueError(
+            f"AES key must be 128, 192, or 256 bits "
+            f"(got {len(key) * 8} bits from {len(key_hex)} hex chars)"
+        )
+
+    iv = encrypted_bytes[:AES.block_size]
+    ciphertext = encrypted_bytes[AES.block_size:]
+    cipher = AES.new(key, AES.MODE_CBC, iv)
+    plaintext = unpad(cipher.decrypt(ciphertext), AES.block_size)
+    return plaintext
+
+
+def _safe_extractall(tf: tarfile.TarFile, dest: Path) -> None:
+    """Extract all members of *tf* into *dest*, rejecting path-traversal entries.
+
+    Each resolved member path must remain under *dest* — any entry whose
+    normalised path escapes the destination directory raises :exc:`ValueError`
+    so that a malicious archive cannot overwrite files outside the import
+    sandbox.
+    """
+    dest_real = dest.resolve()
+    for member in tf.getmembers():
+        target = (dest / member.name).resolve()
+        try:
+            target.relative_to(dest_real)
+        except ValueError:
+            raise ValueError(
+                f"Unsafe path in archive member {member.name!r} would escape "
+                f"the import directory {dest_real}"
+            )
+    tf.extractall(dest)
+
+
+def unpack_import_archive(archive_bytes: bytes, import_dir: Path) -> list[dict]:
+    """Extract a ``.tar.gz`` archive and collect every ``report.json`` inside.
+
+    The archive is written to *import_dir* (which is created if absent).
+    After extraction the function walks the directory tree and parses every
+    file named ``report.json``, returning the list of parsed dicts.  Files
+    that fail to parse are skipped with a warning rather than aborting the
+    whole import.
+
+    Parameters
+    ----------
+    archive_bytes:
+        Raw ``.tar.gz`` bytes (already decrypted).
+    import_dir:
+        Destination directory, typically
+        ``DATA_DIR / "reports" / "imports" / import_id``.
+
+    Returns
+    -------
+    list[dict]
+        One dict per valid ``report.json`` found in the archive.
+    """
+    import_dir.mkdir(parents=True, exist_ok=True)
+
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+        _safe_extractall(tf, import_dir)
+
+    reports: list[dict] = []
+    for root, _dirs, files in os.walk(import_dir):
+        for fname in sorted(files):
+            if fname != "report.json":
+                continue
+            fpath = Path(root) / fname
+            try:
+                with open(fpath, encoding="utf-8") as fh:
+                    reports.append(json.load(fh))
+            except Exception as exc:
+                log.warning("Skipping malformed report.json at %s: %s", fpath, exc)
+
+    log.info("Unpacked %d report(s) from import archive into %s", len(reports), import_dir)
+    return reports

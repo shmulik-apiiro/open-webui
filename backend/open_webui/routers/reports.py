@@ -1,17 +1,24 @@
 import json
 import logging
 import uuid
+from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Form, File, HTTPException, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from open_webui.config import DATA_DIR
 from open_webui.internal.db import get_async_session
 from open_webui.models.reports import ReportForm, ReportModel, Reports
 from open_webui.utils.auth import get_admin_user
-from open_webui.utils.reports import deliver_report_bundle, upload_report_bundle
+from open_webui.utils.reports import (
+    decrypt_archive,
+    deliver_report_bundle,
+    unpack_import_archive,
+    upload_report_bundle,
+)
 
 log = logging.getLogger(__name__)
 
@@ -194,3 +201,94 @@ async def list_reports(
         limit=limit,
         db=db,
     )
+
+
+####################
+# POST /import
+####################
+
+
+@router.post("/import")
+async def import_reports(
+    file: UploadFile = File(...),
+    key: str = Form(...),
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Import reports from an AES-encrypted ``.tar.gz`` bundle.
+
+    Accepts a multipart upload containing:
+
+    * **file** – the encrypted archive (``.tar.gz`` encrypted with AES-CBC;
+      the first 16 bytes of the file are the IV, followed by the
+      PKCS-7-padded ciphertext).
+    * **key** – the hex-encoded symmetric AES key (32, 48, or 64 hex chars
+      for AES-128/192/256).
+
+    The archive is decrypted, unpacked under
+    ``DATA_DIR/reports/imports/{import_id}/``, and every ``report.json``
+    found inside is inserted into the database via :meth:`Reports.insert` so
+    the imported reports appear in ``GET /list``.
+
+    Returns a summary object::
+
+        {
+            "import_id": "<uuid>",
+            "imported": <int>,
+            "reports": [<ReportModel>, ...]
+        }
+    """
+    import_id = str(uuid.uuid4())
+    import_dir: Path = DATA_DIR / "reports" / "imports" / import_id
+
+    encrypted_bytes = await file.read()
+
+    try:
+        archive_bytes = decrypt_archive(encrypted_bytes, key)
+    except Exception as exc:
+        log.error("import_reports decryption error (import_id=%s): %s", import_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Decryption failed: {exc}",
+        )
+
+    try:
+        report_dicts = unpack_import_archive(archive_bytes, import_dir)
+    except Exception as exc:
+        log.error("import_reports extraction error (import_id=%s): %s", import_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Archive extraction failed: {exc}",
+        )
+
+    inserted: list[ReportModel] = []
+    for rd in report_dicts:
+        form = ReportForm(
+            name=rd.get("name", "Imported Report"),
+            definition=rd.get("definition"),
+        )
+        try:
+            result = await Reports.insert(owner_id=user.id, form_data=form, db=db)
+        except Exception as exc:
+            log.warning(
+                "import_reports: failed to insert report %r (import_id=%s): %s",
+                rd.get("name"),
+                import_id,
+                exc,
+            )
+            continue
+        if result:
+            inserted.append(result)
+
+    log.info(
+        "import_reports: import_id=%s inserted %d/%d report(s) for user %s",
+        import_id,
+        len(inserted),
+        len(report_dicts),
+        user.id,
+    )
+    return {
+        "import_id": import_id,
+        "imported": len(inserted),
+        "reports": [r.model_dump() for r in inserted],
+    }
