@@ -17,12 +17,15 @@ import os
 import re
 import socket
 import tarfile
+import threading
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from ssl import CERT_NONE, CERT_REQUIRED, PROTOCOL_TLS
 from typing import Any
+
+from cachetools import TTLCache
 
 import boto3
 import httpx
@@ -48,6 +51,221 @@ from open_webui.config import (
 _DELIVERY_MAX_RESPONSE_BYTES = 4096
 
 log = logging.getLogger(__name__)
+
+####################
+# Aggregate rows cache
+####################
+
+# Aggregate query results are cached for 10 minutes to absorb repeated dashboard
+# polling without re-running the SQL or making additional S3 round-trips.
+_CACHE_TTL = 600  # seconds (10 minutes)
+_CACHE_MAXSIZE = 512
+_REDIS_KEY_PREFIX = "webui:reports:"
+
+# In-process L1 cache.  cachetools.TTLCache is not thread-safe on its own;
+# all accesses are serialised through _rows_cache_lock.
+_rows_cache: TTLCache = TTLCache(maxsize=_CACHE_MAXSIZE, ttl=_CACHE_TTL)
+_rows_cache_lock = threading.Lock()
+
+# ---------------------------------------------------------------------------
+# Internal key helpers
+# ---------------------------------------------------------------------------
+
+# Three logical key namespaces:
+#   1. primary   – full composite (user_id, report_id, body_hash)
+#   2. by-body   – dedup lookup from the aggregate endpoint
+#   3. by-report – lookup from deliver / manifest endpoints
+
+
+def _l1_primary(user_id: str, report_id: str, body_hash: str) -> tuple:
+    return (user_id, report_id, body_hash)
+
+
+def _l1_body(user_id: str, body_hash: str) -> tuple:
+    return ("body", user_id, body_hash)
+
+
+def _l1_report(user_id: str, report_id: str) -> tuple:
+    return ("report", user_id, report_id)
+
+
+def _redis_primary(user_id: str, report_id: str, body_hash: str) -> str:
+    return f"{_REDIS_KEY_PREFIX}{user_id}:{report_id}:{body_hash}"
+
+
+def _redis_body(user_id: str, body_hash: str) -> str:
+    return f"{_REDIS_KEY_PREFIX}body:{user_id}:{body_hash}"
+
+
+def _redis_report(user_id: str, report_id: str) -> str:
+    return f"{_REDIS_KEY_PREFIX}report:{user_id}:{report_id}"
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def compute_request_body_hash(body: dict) -> str:
+    """
+    Return a stable SHA-256 hex digest of *body* suitable for cache key use.
+
+    The dict is serialised as canonical JSON (``sort_keys=True``, compact
+    separators) before hashing so that key ordering differences do not produce
+    distinct digests.
+    """
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _get_l1_then_redis(l1_key: tuple, redis_key: str, redis_client: Any) -> dict | None:
+    """
+    Check L1 (in-process TTLCache) then L2 (Redis) for *l1_key* / *redis_key*.
+
+    On an L2 hit the entry is promoted to L1 so subsequent requests in the
+    same replica are served entirely in-process.  Cache data is deserialised
+    with ``json.loads`` (no code execution).  Any Redis error is logged at
+    DEBUG level and treated as a miss so the caller falls back to live data.
+    """
+    with _rows_cache_lock:
+        entry = _rows_cache.get(l1_key)
+    if entry is not None:
+        return entry
+
+    if redis_client is None:
+        return None
+
+    try:
+        raw = redis_client.get(redis_key)
+    except Exception:
+        log.debug("reports cache Redis get failed key=%s", redis_key)
+        return None
+
+    if raw is None:
+        return None
+
+    try:
+        entry = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        log.debug("reports cache Redis value unparseable key=%s", redis_key)
+        return None
+
+    with _rows_cache_lock:
+        _rows_cache[l1_key] = entry
+    return entry
+
+
+def cache_aggregate_result(
+    user_id: str,
+    report_id: str,
+    body_hash: str,
+    rows: list[dict],
+    metric: str,
+    period: str,
+    s3_key: str,
+    manifest: dict,
+    redis_client: Any = None,
+) -> None:
+    """
+    Persist an aggregate result in L1 and L2 caches under three key namespaces
+    so it can be retrieved by the aggregate, deliver, and manifest endpoints.
+
+    The entry stores everything needed to reconstruct a full response without
+    re-running the SQL or re-fetching from S3:
+
+    * ``rows``     — rendered row dicts (period_start, value, computed cols)
+    * ``metric``   — original metric label
+    * ``period``   — original period label
+    * ``s3_key``   — full ``s3://…`` URI returned to the caller
+    * ``manifest`` — signed manifest dict (avoids re-signing on manifest reads)
+    * ``report_id``, ``body_hash`` — reproduced for convenience
+
+    No row values are logged to protect any PII they may contain.
+    """
+    entry: dict = {
+        "report_id": report_id,
+        "body_hash": body_hash,
+        "rows": rows,
+        "metric": metric,
+        "period": period,
+        "s3_key": s3_key,
+        "manifest": manifest,
+    }
+
+    with _rows_cache_lock:
+        _rows_cache[_l1_primary(user_id, report_id, body_hash)] = entry
+        _rows_cache[_l1_body(user_id, body_hash)] = entry
+        _rows_cache[_l1_report(user_id, report_id)] = entry
+
+    log.info(
+        "cache_aggregate_result stored user_id=%s report_id=%s metric=%s period=%s",
+        user_id,
+        report_id,
+        metric,
+        period,
+    )
+
+    if redis_client is None:
+        return
+
+    try:
+        entry_json = json.dumps(entry, separators=(",", ":"))
+        redis_client.setex(_redis_primary(user_id, report_id, body_hash), _CACHE_TTL, entry_json)
+        redis_client.setex(_redis_body(user_id, body_hash), _CACHE_TTL, entry_json)
+        redis_client.setex(_redis_report(user_id, report_id), _CACHE_TTL, entry_json)
+    except Exception:
+        # Redis unavailable — L1 still serves the current replica.
+        log.debug(
+            "cache_aggregate_result Redis write failed report_id=%s",
+            report_id,
+        )
+
+
+def get_cached_by_body(
+    user_id: str,
+    body_hash: str,
+    redis_client: Any = None,
+) -> dict | None:
+    """
+    Look up a cached aggregate result by user identity and request-body hash.
+
+    Called by the aggregate endpoint before running the SQL query.  Returns the
+    cached entry dict (``rows``, ``metric``, ``period``, ``s3_key``,
+    ``manifest``, ``report_id``) on a hit, or ``None`` on a miss.
+    """
+    return _get_l1_then_redis(
+        _l1_body(user_id, body_hash),
+        _redis_body(user_id, body_hash),
+        redis_client,
+    )
+
+
+def get_cached_by_report_id(
+    user_id: str,
+    report_id: str,
+    redis_client: Any = None,
+) -> dict | None:
+    """
+    Look up a cached aggregate result by user identity and report identifier.
+
+    Called by the deliver and manifest endpoints so they can serve from cache
+    without re-fetching from S3.  Cache access is logged for auditing.
+
+    Returns the cached entry dict or ``None`` on a miss.
+    """
+    entry = _get_l1_then_redis(
+        _l1_report(user_id, report_id),
+        _redis_report(user_id, report_id),
+        redis_client,
+    )
+    if entry is not None:
+        log.info(
+            "get_cached_by_report_id cache hit user_id=%s report_id=%s",
+            user_id,
+            report_id,
+        )
+    return entry
+
 
 ####################
 # Computed columns

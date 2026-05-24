@@ -19,9 +19,13 @@ from open_webui.utils.auth import get_admin_user
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.redis import get_redis_client
 from open_webui.utils.reports import (
+    cache_aggregate_result,
+    compute_request_body_hash,
     deliver_report_bundle,
     evaluate_computed_columns,
     fetch_report_bundle,
+    get_cached_by_body,
+    get_cached_by_report_id,
     resolve_ldap_audience,
     sign_manifest,
     unpack_import_archive,
@@ -493,6 +497,29 @@ async def aggregate(
         body.period,
     )
 
+    # ------------------------------------------------------------------
+    # Cache check — skip SQL entirely on a hit.
+    # The body hash covers all fields that affect query output (metric,
+    # period, where, filename, computed_columns).
+    # ------------------------------------------------------------------
+    body_hash = compute_request_body_hash(body.model_dump())
+    redis_client = get_redis_client()
+    cached = get_cached_by_body(user.id, body_hash, redis_client)
+    if cached is not None:
+        log.info(
+            "reports.aggregate cache hit user_id=%s metric=%s period=%s",
+            user.id,
+            body.metric,
+            body.period,
+        )
+        rows = [AggregateRow(**r) for r in cached["rows"]]
+        return AggregateResponse(
+            metric=cached["metric"],
+            period=cached["period"],
+            rows=rows,
+            s3_key=cached["s3_key"],
+        )
+
     # Parse and validate the WHERE clause — raises 400 on bad input.
     where_sql, params = _parse_where(body.where or "")
 
@@ -605,6 +632,21 @@ async def aggregate(
             detail="Manifest upload failed.",
         )
 
+    # Populate the results cache so that subsequent deliver / manifest calls
+    # can be served without re-fetching from S3, and so that an identical
+    # aggregate request within the TTL window is answered from cache.
+    cache_aggregate_result(
+        user_id=user.id,
+        report_id=report_id,
+        body_hash=body_hash,
+        rows=[r.model_dump() for r in rows],
+        metric=body.metric,
+        period=body.period,
+        s3_key=s3_key,
+        manifest=manifest,
+        redis_client=redis_client,
+    )
+
     return AggregateResponse(metric=body.metric, period=body.period, rows=rows, s3_key=s3_key)
 
 
@@ -687,25 +729,41 @@ async def deliver_report(
             detail="You are not authorized to deliver this report.",
         )
 
-    # Fetch the bundle from S3.
-    try:
-        data = fetch_report_bundle(report_id=id, filename=body.filename)
-    except FileNotFoundError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Report bundle not found in S3.",
-        )
-    except (ValueError, RuntimeError) as exc:
-        log.error(
-            "reports.deliver S3 fetch failed admin user_id=%s report_id=%s: %s",
+    # Fetch the bundle — check the cache before hitting S3.
+    cached = get_cached_by_report_id(user.id, id, get_redis_client())
+    if cached is not None:
+        # Reconstruct the bundle bytes from the cached payload so that the
+        # deliver path skips the S3 round-trip entirely.
+        payload = {
+            "metric": cached["metric"],
+            "period": cached["period"],
+            "rows": cached["rows"],
+        }
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        log.info(
+            "reports.deliver served from cache user_id=%s report_id=%s",
             user.id,
             id,
-            type(exc).__name__,
         )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to retrieve report bundle.",
-        )
+    else:
+        try:
+            data = fetch_report_bundle(report_id=id, filename=body.filename)
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Report bundle not found in S3.",
+            )
+        except (ValueError, RuntimeError) as exc:
+            log.error(
+                "reports.deliver S3 fetch failed admin user_id=%s report_id=%s: %s",
+                user.id,
+                id,
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to retrieve report bundle.",
+            )
 
     # Deliver the bundle to the caller-supplied destination.
     try:
@@ -1020,6 +1078,16 @@ async def get_report_manifest(
         user.id,
         id,
     )
+
+    # Check the cache before fetching from S3.
+    cached = get_cached_by_report_id(user.id, id, get_redis_client())
+    if cached is not None:
+        log.info(
+            "reports.manifest served from cache user_id=%s report_id=%s",
+            user.id,
+            id,
+        )
+        return cached["manifest"]
 
     try:
         manifest_data = fetch_report_bundle(report_id=id, filename="manifest.json")
