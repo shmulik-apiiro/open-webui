@@ -1,0 +1,299 @@
+import logging
+import re
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, field_validator
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from open_webui.internal.db import get_async_session
+from open_webui.models.reports import ReportForm, ReportModel, Reports
+from open_webui.models.users import UserModel
+from open_webui.utils.auth import get_admin_user
+
+router = APIRouter()
+log = logging.getLogger(__name__)
+
+####################
+# Allowlists
+####################
+
+_ALLOWED_METRICS = {"messages", "tokens", "active_users"}
+_ALLOWED_PERIODS = {"day", "week", "month"}
+
+# Strict map from user-supplied "table.column" reference → quoted SQL identifier.
+# Only columns explicitly listed here may appear in the WHERE clause.
+_ALLOWED_COLUMNS: dict[str, str] = {
+    "chat.id": "chat.id",
+    "chat.user_id": "chat.user_id",
+    "chat.created_at": "chat.created_at",
+    "chat.updated_at": "chat.updated_at",
+    "chat.archived": "chat.archived",
+    "chat_message.id": "chat_message.id",
+    "chat_message.chat_id": "chat_message.chat_id",
+    "chat_message.role": "chat_message.role",
+    "chat_message.created_at": "chat_message.created_at",
+    "user.id": '"user".id',
+    "user.role": '"user".role',
+}
+
+_ALLOWED_OPERATORS = {"=", "!=", ">", "<", ">=", "<=", "LIKE"}
+
+# Bucket width in seconds per period label
+_PERIOD_SECONDS: dict[str, int] = {
+    "day": 86400,
+    "week": 604800,
+    "month": 2592000,
+}
+
+# SELECT expression per metric
+_METRIC_SELECT: dict[str, str] = {
+    "messages": "COUNT(chat_message.id)",
+    "tokens": "COALESCE(SUM(CAST(chat_message.usage->>'$.total_tokens' AS INTEGER)), 0)",
+    "active_users": "COUNT(DISTINCT chat.user_id)",
+}
+
+####################
+# Where-clause parser
+####################
+
+# Matches a single "table.column OP value" condition (no nested expressions).
+# Values may be single-quoted strings or integers/decimals.
+_CONDITION_RE = re.compile(
+    r"""
+    ^\s*
+    (?P<col>[a-z_]+\.[a-z_]+)             # table.column
+    \s*
+    (?P<op>!=|>=|<=|>|<|=|LIKE|like)      # comparison operator
+    \s*
+    (?P<val>'[^']*'|-?\d+(?:\.\d+)?)      # quoted string or number
+    \s*$
+    """,
+    re.VERBOSE,
+)
+
+
+def _parse_where(where: str) -> tuple[str, dict]:
+    """
+    Parse a user-supplied WHERE string into a safe parameterised SQL fragment.
+
+    Returns (sql_fragment, bound_params).  Raises HTTPException 400 on any
+    input that does not match the strict schema — rejecting it outright is
+    safer than trying to sanitise an unknown structure.
+
+    Design rules:
+    * Conditions are joined only by AND (OR is intentionally unsupported).
+    * Each condition must be exactly <allowed_column> <allowed_op> <literal>.
+    * Column names are looked up in _ALLOWED_COLUMNS; only the pre-approved
+      SQL identifier is ever emitted — never the user string verbatim.
+    * Values are bound as SQLAlchemy named parameters — never interpolated.
+    """
+    if not where or not where.strip():
+        return "", {}
+
+    raw_parts = re.split(r"\bAND\b", where, flags=re.IGNORECASE)
+    sql_parts: list[str] = []
+    params: dict[str, object] = {}
+
+    for idx, part in enumerate(raw_parts):
+        m = _CONDITION_RE.match(part)
+        if not m:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid WHERE condition at position {idx + 1}. "
+                "Each condition must be: <table.column> <operator> <value>. "
+                "Conditions must be joined with AND.",
+            )
+
+        col_ref = m.group("col").lower()
+        operator = m.group("op").upper()
+        raw_val = m.group("val")
+
+        if col_ref not in _ALLOWED_COLUMNS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Column '{col_ref}' is not permitted in WHERE clause.",
+            )
+        if operator not in _ALLOWED_OPERATORS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Operator '{operator}' is not permitted.",
+            )
+
+        safe_col = _ALLOWED_COLUMNS[col_ref]
+        param_name = f"w{idx}"
+
+        if raw_val.startswith("'") and raw_val.endswith("'"):
+            value: object = raw_val[1:-1]
+        else:
+            try:
+                value = int(raw_val) if "." not in raw_val else float(raw_val)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Could not parse value at position {idx + 1}.",
+                )
+
+        sql_parts.append(f"{safe_col} {operator} :{param_name}")
+        params[param_name] = value
+
+    return " AND ".join(sql_parts), params
+
+
+####################
+# Request / Response schemas
+####################
+
+
+class AggregateRequest(BaseModel):
+    metric: str
+    period: str
+    where: Optional[str] = None
+
+    @field_validator("metric")
+    @classmethod
+    def validate_metric(cls, v: str) -> str:
+        if v not in _ALLOWED_METRICS:
+            raise ValueError(
+                f"metric must be one of: {', '.join(sorted(_ALLOWED_METRICS))}"
+            )
+        return v
+
+    @field_validator("period")
+    @classmethod
+    def validate_period(cls, v: str) -> str:
+        if v not in _ALLOWED_PERIODS:
+            raise ValueError(
+                f"period must be one of: {', '.join(sorted(_ALLOWED_PERIODS))}"
+            )
+        return v
+
+
+class AggregateRow(BaseModel):
+    period_start: int
+    value: int
+
+
+class AggregateResponse(BaseModel):
+    metric: str
+    period: str
+    rows: list[AggregateRow]
+
+
+class ListResponse(BaseModel):
+    reports: list[ReportModel]
+    page: int
+    page_size: int
+
+
+####################
+# POST /aggregate
+####################
+
+
+@router.post(
+    "/aggregate",
+    response_model=AggregateResponse,
+    summary="Run an aggregate compliance query (admin only)",
+)
+async def aggregate(
+    body: AggregateRequest,
+    user: UserModel = Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+) -> AggregateResponse:
+    log.info(
+        "reports.aggregate called by admin user_id=%s metric=%s period=%s",
+        user.id,
+        body.metric,
+        body.period,
+    )
+
+    # Parse and validate the WHERE clause — raises 400 on bad input.
+    where_sql, params = _parse_where(body.where or "")
+
+    # Build the period-bucket expression using integer arithmetic so it works
+    # on both SQLite (epoch integers) and PostgreSQL.
+    bucket_secs = _PERIOD_SECONDS[body.metric if body.metric in _PERIOD_SECONDS else body.period]
+    bucket_secs = _PERIOD_SECONDS[body.period]
+    select_expr = _METRIC_SELECT[body.metric]
+
+    where_clause = f"WHERE {where_sql}" if where_sql else ""
+
+    # All identifiers (table names, column names, operators) in the query
+    # template are hard-coded constants — only values come from user input
+    # and those are passed as bound parameters via :w0, :w1, … above.
+    raw_sql = f"""
+        SELECT
+            {select_expr} AS value,
+            (CAST(chat.created_at AS INTEGER) / :bucket_secs) * :bucket_secs
+                AS period_start
+        FROM chat
+        JOIN chat_message ON chat_message.chat_id = chat.id
+        JOIN "user" ON "user".id = chat.user_id
+        {where_clause}
+        GROUP BY period_start
+        ORDER BY period_start DESC
+    """
+
+    params["bucket_secs"] = bucket_secs
+
+    try:
+        result = await db.execute(text(raw_sql), params)
+        rows_raw = result.fetchall()
+    except Exception as exc:
+        # Log the error without the user-supplied values to avoid PII leakage.
+        log.error(
+            "reports.aggregate query failed for admin user_id=%s metric=%s period=%s: %s",
+            user.id,
+            body.metric,
+            body.period,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Query execution failed.",
+        )
+
+    rows = [AggregateRow(period_start=int(r.period_start), value=int(r.value)) for r in rows_raw]
+
+    log.info(
+        "reports.aggregate completed admin user_id=%s metric=%s period=%s rows=%d",
+        user.id,
+        body.metric,
+        body.period,
+        len(rows),
+    )
+    return AggregateResponse(metric=body.metric, period=body.period, rows=rows)
+
+
+####################
+# GET /list
+####################
+
+
+@router.get(
+    "/list",
+    response_model=ListResponse,
+    summary="List saved compliance reports for the calling admin (paginated)",
+)
+async def list_reports(
+    page: int = Query(default=1, ge=1, description="1-based page number"),
+    page_size: int = Query(default=20, ge=1, le=100, description="Items per page"),
+    user: UserModel = Depends(get_admin_user),
+) -> ListResponse:
+    log.info(
+        "reports.list called by admin user_id=%s page=%d page_size=%d",
+        user.id,
+        page,
+        page_size,
+    )
+
+    skip = (page - 1) * page_size
+    items = await Reports.list_by_owner(
+        owner_id=user.id,
+        skip=skip,
+        limit=page_size,
+    )
+
+    return ListResponse(reports=items, page=page, page_size=page_size)
