@@ -7,19 +7,20 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.config import EXPORT_DIR
 from open_webui.internal.db import get_async_session
-from open_webui.models.reports import ReportForm, ReportModel, Reports
+from open_webui.models.reports import ComputedColumnDef, ReportForm, ReportModel, Reports
 from open_webui.models.users import UserModel
 from open_webui.utils.auth import get_admin_user
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.redis import get_redis_client
 from open_webui.utils.reports import (
     deliver_report_bundle,
+    evaluate_computed_columns,
     fetch_report_bundle,
     resolve_ldap_audience,
     sign_manifest,
@@ -220,6 +221,7 @@ class AggregateRequest(BaseModel):
     period: str
     filename: str
     where: Optional[str] = None
+    computed_columns: list[ComputedColumnDef] = []
 
     @field_validator("metric")
     @classmethod
@@ -252,6 +254,8 @@ class AggregateRequest(BaseModel):
 
 
 class AggregateRow(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     period_start: int
     value: int
 
@@ -535,7 +539,11 @@ async def aggregate(
             detail="Query execution failed.",
         )
 
-    rows = [AggregateRow(period_start=int(r.period_start), value=int(r.value)) for r in rows_raw]
+    rows = []
+    for r in rows_raw:
+        row_dict = {"period_start": int(r.period_start), "value": int(r.value)}
+        row_dict = evaluate_computed_columns(row_dict, body.computed_columns)
+        rows.append(AggregateRow(**row_dict))
 
     log.info(
         "reports.aggregate completed admin user_id=%s metric=%s period=%s rows=%d",

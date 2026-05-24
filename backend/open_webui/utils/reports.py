@@ -5,12 +5,14 @@ Kept intentionally self-contained so the report upload flow does not depend
 on the generic StorageProvider abstraction used by the rest of the app.
 """
 
+import ast
 import asyncio
 import hashlib
 import io
 import ipaddress
 import json
 import logging
+import operator as _op
 import os
 import re
 import socket
@@ -20,6 +22,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from ssl import CERT_NONE, CERT_REQUIRED, PROTOCOL_TLS
+from typing import Any
 
 import boto3
 import httpx
@@ -45,6 +48,198 @@ from open_webui.config import (
 _DELIVERY_MAX_RESPONSE_BYTES = 4096
 
 log = logging.getLogger(__name__)
+
+####################
+# Computed columns
+####################
+
+# Arithmetic operators permitted in formulas.
+_FORMULA_BINOPS: dict = {
+    ast.Add: _op.add,
+    ast.Sub: _op.sub,
+    ast.Mult: _op.mul,
+    ast.Div: _op.truediv,
+    ast.FloorDiv: _op.floordiv,
+    ast.Mod: _op.mod,
+    ast.Pow: _op.pow,
+}
+_FORMULA_UNARYOPS: dict = {
+    ast.USub: _op.neg,
+    ast.UAdd: _op.pos,
+}
+_FORMULA_COMPAREOPS: dict = {
+    ast.Eq: _op.eq,
+    ast.NotEq: _op.ne,
+    ast.Lt: _op.lt,
+    ast.LtE: _op.le,
+    ast.Gt: _op.gt,
+    ast.GtE: _op.ge,
+}
+# Functions that formulas may call by name.
+_FORMULA_SAFE_CALLS: dict[str, Any] = {
+    "max": max,
+    "min": min,
+    "abs": abs,
+    "round": round,
+    "int": int,
+    "float": float,
+}
+# AST node types that are structurally permitted.
+_FORMULA_SAFE_NODES = (
+    ast.Expression,
+    ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp, ast.IfExp,
+    ast.Constant, ast.Name, ast.Call, ast.Load,
+    # operator node types
+    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+    ast.USub, ast.UAdd,
+    # comparison operator node types
+    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    # boolean operator node types
+    ast.And, ast.Or, ast.Not,
+)
+
+
+def _check_formula_ast(node: ast.AST) -> None:
+    """
+    Walk *node* and raise ``ValueError`` on any unsafe construct.
+
+    Only a strictly limited subset of the Python AST is permitted:
+    arithmetic / comparison / boolean expressions, ternary (if/else),
+    numeric/string literals, column name references, and calls to an
+    explicit function allowlist.  Attribute access, imports, assignments,
+    starred args, and dunder names are all rejected.
+    """
+    if not isinstance(node, _FORMULA_SAFE_NODES):
+        raise ValueError(f"unsupported expression construct: {type(node).__name__}")
+    if isinstance(node, ast.Name) and node.id.startswith("__"):
+        raise ValueError(f"dunder names are not permitted in formulas ({node.id!r})")
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name):
+            raise ValueError(
+                "only simple function calls are allowed (no attribute calls)"
+            )
+        if node.func.id not in _FORMULA_SAFE_CALLS:
+            raise ValueError(
+                f"function {node.func.id!r} is not allowed in formulas; "
+                f"permitted: {', '.join(sorted(_FORMULA_SAFE_CALLS))}"
+            )
+        if node.keywords:
+            raise ValueError(
+                "keyword arguments are not allowed in formula function calls"
+            )
+    for child in ast.iter_child_nodes(node):
+        _check_formula_ast(child)
+
+
+def _eval_formula_node(node: ast.AST, env: dict[str, Any]) -> Any:
+    """Recursively evaluate a pre-validated formula AST node against *env*."""
+    if isinstance(node, ast.Expression):
+        return _eval_formula_node(node.body, env)
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in _FORMULA_SAFE_CALLS:
+            return _FORMULA_SAFE_CALLS[node.id]
+        if node.id in env:
+            return env[node.id]
+        raise ValueError(f"unknown column or name: {node.id!r}")
+    if isinstance(node, ast.BinOp):
+        left = _eval_formula_node(node.left, env)
+        right = _eval_formula_node(node.right, env)
+        fn = _FORMULA_BINOPS.get(type(node.op))
+        if fn is None:
+            raise ValueError(f"unsupported binary operator: {type(node.op).__name__}")
+        return fn(left, right)
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_formula_node(node.operand, env)
+        fn = _FORMULA_UNARYOPS.get(type(node.op))
+        if fn is None:
+            raise ValueError(f"unsupported unary operator: {type(node.op).__name__}")
+        return fn(operand)
+    if isinstance(node, ast.Compare):
+        left = _eval_formula_node(node.left, env)
+        for cmp_op, comparator in zip(node.ops, node.comparators):
+            right = _eval_formula_node(comparator, env)
+            fn = _FORMULA_COMPAREOPS.get(type(cmp_op))
+            if fn is None:
+                raise ValueError(
+                    f"unsupported comparison operator: {type(cmp_op).__name__}"
+                )
+            if not fn(left, right):
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.BoolOp):
+        values = [_eval_formula_node(v, env) for v in node.values]
+        if isinstance(node.op, ast.And):
+            return all(values)
+        return any(values)
+    if isinstance(node, ast.IfExp):
+        test = _eval_formula_node(node.test, env)
+        return (
+            _eval_formula_node(node.body, env)
+            if test
+            else _eval_formula_node(node.orelse, env)
+        )
+    if isinstance(node, ast.Call):
+        fn = _FORMULA_SAFE_CALLS[node.func.id]
+        args = [_eval_formula_node(a, env) for a in node.args]
+        return fn(*args)
+    raise ValueError(f"unhandled expression node type: {type(node).__name__}")
+
+
+def evaluate_computed_columns(
+    row: dict[str, Any],
+    computed_columns: list,
+) -> dict[str, Any]:
+    """
+    Apply *computed_columns* formulas to *row* and return an updated copy.
+
+    Each entry in *computed_columns* must expose ``.name`` and ``.formula``
+    attributes (or dict keys with those names).  The formula is a Python
+    arithmetic/comparison expression that may reference the row's existing
+    column names as variables and call the permitted function set
+    (``max``, ``min``, ``abs``, ``round``, ``int``, ``float``).
+
+    Evaluation failures set the column value to ``None`` and are logged at
+    WARNING level.  Column *values* are never included in log output to
+    protect any PII that may be present in the row.
+    """
+    if not computed_columns:
+        return row
+    result: dict[str, Any] = dict(row)
+    for col_def in computed_columns:
+        name: str = (
+            col_def.name if hasattr(col_def, "name") else col_def["name"]
+        )
+        formula: str = (
+            col_def.formula if hasattr(col_def, "formula") else col_def["formula"]
+        )
+        try:
+            tree = ast.parse(formula, mode="eval")
+            _check_formula_ast(tree)
+            result[name] = _eval_formula_node(tree, result)
+        except ZeroDivisionError:
+            log.warning("computed_columns eval: division by zero col=%s", name)
+            result[name] = None
+        except SyntaxError:
+            log.warning(
+                "computed_columns eval: syntax error in formula col=%s", name
+            )
+            result[name] = None
+        except (ValueError, TypeError, KeyError) as exc:
+            log.warning(
+                "computed_columns eval failed col=%s error_type=%s",
+                name,
+                type(exc).__name__,
+            )
+            result[name] = None
+    return result
+
+
+####################
+# Filename validation
+####################
 
 # Strict allowlist: must start with an alphanumeric character and contain only
 # alphanumeric characters, hyphens, underscores, or dots.  No path separators,

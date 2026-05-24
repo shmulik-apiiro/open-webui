@@ -1,9 +1,10 @@
 import logging
+import re
 import time
 import uuid
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from sqlalchemy import BigInteger, Column, String, Text, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +32,26 @@ class Report(Base):
 # Pydantic Models
 ####################
 
+# Computed column names must be valid Python identifiers and not dunder names.
+_SAFE_COL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+
+
+class ComputedColumnDef(BaseModel):
+    """A single derived-metric definition stored in a report's ``computed_columns`` list."""
+
+    name: str
+    formula: str
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        if not _SAFE_COL_NAME_RE.match(v) or v.startswith("__"):
+            raise ValueError(
+                "computed column name must be a valid identifier "
+                "(1–64 alphanumeric/underscore chars, no leading dunders)"
+            )
+        return v
+
 
 class ReportModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -39,13 +60,29 @@ class ReportModel(BaseModel):
     owner_id: str
     name: str
     definition: Optional[dict] = None
+    computed_columns: list[ComputedColumnDef] = []
     created_at: int
     updated_at: int
+
+    @model_validator(mode="after")
+    def _populate_computed_columns(self) -> "ReportModel":
+        """Deserialise ``definition["computed_columns"]`` into typed objects."""
+        if self.definition and "computed_columns" in self.definition:
+            raw = self.definition.get("computed_columns", [])
+            if isinstance(raw, list):
+                try:
+                    self.computed_columns = [
+                        ComputedColumnDef.model_validate(c) for c in raw
+                    ]
+                except Exception:
+                    pass
+        return self
 
 
 class ReportForm(BaseModel):
     name: str
     definition: Optional[dict] = None
+    computed_columns: list[ComputedColumnDef] = []
 
 
 ####################
@@ -62,11 +99,17 @@ class ReportsTable:
     ) -> Optional[ReportModel]:
         async with get_async_db_context(db) as session:
             now = int(time.time())
+            # Merge computed_columns into definition so they are persisted together.
+            definition: Optional[dict] = dict(form.definition) if form.definition else {}
+            if form.computed_columns:
+                definition["computed_columns"] = [
+                    c.model_dump() for c in form.computed_columns
+                ]
             report = Report(
                 id=str(uuid.uuid4()),
                 owner_id=owner_id,
                 name=form.name,
-                definition=form.definition,
+                definition=definition or None,
                 created_at=now,
                 updated_at=now,
             )
