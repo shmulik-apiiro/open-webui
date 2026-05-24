@@ -2,13 +2,16 @@ import json
 import logging
 import re
 import uuid
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from open_webui.config import EXPORT_DIR
 from open_webui.internal.db import get_async_session
 from open_webui.models.reports import ReportForm, ReportModel, Reports
 from open_webui.models.users import UserModel
@@ -38,6 +41,13 @@ _deliver_rate_limiter = RateLimiter(
 _import_rate_limiter = RateLimiter(
     redis_client=get_redis_client(),
     limit=5,
+    window=60,
+)
+
+# Rate-limit download calls to 30 per minute per admin user.
+_download_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(),
+    limit=30,
     window=60,
 )
 
@@ -176,6 +186,15 @@ def _parse_where(where: str) -> tuple[str, dict]:
 # caller-supplied filenames.  The name must start with an alphanumeric character
 # so it cannot be confused with a hidden file or a relative-path component.
 _SAFE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._\-]{0,254}$")
+
+# Report IDs are standard UUID v4 strings.
+_REPORT_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+# Only these file extensions may be downloaded from a report bundle.
+_ALLOWED_DOWNLOAD_EXTENSIONS = {".json", ".csv"}
 
 
 class AggregateRequest(BaseModel):
@@ -611,3 +630,93 @@ async def deliver_report(
         upstream_status=upstream_status,
         upstream_body=upstream_body.decode("utf-8", errors="replace"),
     )
+
+
+####################
+# GET /{id}/download
+####################
+
+
+@router.get(
+    "/{id}/download",
+    summary="Stream a report bundle file back to the admin",
+)
+async def download_report(
+    id: str,
+    filename: str = Query(..., description="Filename within the report bundle (e.g. bundle.json, summary.csv)"),
+    user: UserModel = Depends(get_admin_user),
+) -> FileResponse:
+    if _download_rate_limiter.is_limited(f"download:{user.id}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many download requests. Please wait before retrying.",
+        )
+
+    # Validate report_id — must be a UUID.
+    if not _REPORT_ID_RE.match(id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="report_id must be a valid UUID.",
+        )
+
+    # Validate filename — reject traversal sequences, restrict to allowed extensions.
+    if not _SAFE_FILENAME_RE.match(filename) or ".." in filename or "/" in filename or "\\" in filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="filename contains invalid characters or path components.",
+        )
+    suffix = Path(filename).suffix.lower()
+    if suffix not in _ALLOWED_DOWNLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"filename extension must be one of: {', '.join(sorted(_ALLOWED_DOWNLOAD_EXTENSIONS))}",
+        )
+
+    log.info(
+        "reports.download called admin user_id=%s report_id=%s",
+        user.id,
+        id,
+    )
+
+    # Object-level authorization: the calling admin must own this report.
+    report = await Reports.get_by_id(id)
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not found.",
+        )
+    if report.owner_id != user.id:
+        log.warning(
+            "reports.download authorization denied user_id=%s report_id=%s owner_id=%s",
+            user.id,
+            id,
+            report.owner_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to download this report.",
+        )
+
+    # Resolve the file path and guard against any residual traversal.
+    export_base = EXPORT_DIR / id
+    file_path = (export_base / filename).resolve()
+    if not str(file_path).startswith(str(export_base.resolve()) + "/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file path.",
+        )
+
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found.",
+        )
+
+    log.info(
+        "reports.download serving admin user_id=%s report_id=%s filename=%s",
+        user.id,
+        id,
+        filename,
+    )
+
+    return FileResponse(file_path)
