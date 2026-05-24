@@ -4,7 +4,7 @@ import re
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,7 @@ from open_webui.utils.redis import get_redis_client
 from open_webui.utils.reports import (
     deliver_report_bundle,
     fetch_report_bundle,
+    unpack_import_archive,
     upload_report_bundle,
 )
 
@@ -29,6 +30,14 @@ log = logging.getLogger(__name__)
 _deliver_rate_limiter = RateLimiter(
     redis_client=get_redis_client(),
     limit=10,
+    window=60,
+)
+
+# Rate-limit import calls to 5 per minute per admin user.
+# Imports decrypt and extract archives; stricter limit prevents resource exhaustion.
+_import_rate_limiter = RateLimiter(
+    redis_client=get_redis_client(),
+    limit=5,
     window=60,
 )
 
@@ -249,6 +258,120 @@ class DeliverRequest(BaseModel):
 class DeliverResponse(BaseModel):
     upstream_status: int
     upstream_body: str
+
+
+class ImportResponse(BaseModel):
+    import_id: str
+    imported_count: int
+    report_ids: list[str]
+
+
+####################
+# POST /import
+####################
+
+# Allowed MIME types for the uploaded archive (advisory — magic bytes are
+# checked independently inside unpack_import_archive).
+_ALLOWED_ARCHIVE_CONTENT_TYPES = {
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-tar",
+    "application/octet-stream",
+}
+
+# Symmetric key must be exactly 64 hex digits (32 bytes / AES-256).
+_KEY_HEX_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+
+
+@router.post(
+    "/import",
+    response_model=ImportResponse,
+    summary="Import an encrypted .tar.gz report archive from another instance (admin only)",
+)
+async def import_reports(
+    archive: UploadFile = File(..., description="AES-256-GCM-encrypted .tar.gz archive"),
+    key: str = Form(..., description="Symmetric key as exactly 64 hex characters (AES-256)"),
+    user: UserModel = Depends(get_admin_user),
+) -> ImportResponse:
+    # Rate-limit per admin to prevent brute-force on the symmetric key and
+    # resource exhaustion from large or repeated archive uploads.
+    if _import_rate_limiter.is_limited(f"import:{user.id}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many import requests. Please wait before retrying.",
+        )
+
+    # Log intent without any reference to the key.
+    log.info(
+        "reports.import called admin user_id=%s filename=%s",
+        user.id,
+        archive.filename or "<unnamed>",
+    )
+
+    # --- Input validation --------------------------------------------------
+
+    # Validate key format early so we can fail before reading the (potentially
+    # large) upload body.  The key itself must never appear in any log line.
+    key = key.strip()
+    if not _KEY_HEX_RE.match(key):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="key must be exactly 64 hexadecimal characters (32 bytes, AES-256).",
+        )
+
+    filename = archive.filename or ""
+    if not (filename.endswith(".tar.gz") or filename.endswith(".tgz")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file must have a .tar.gz or .tgz extension.",
+        )
+
+    encrypted_data = await archive.read()
+
+    # --- Decrypt, unpack, collect report.json payloads --------------------
+    try:
+        import_id, payloads = unpack_import_archive(
+            encrypted_data=encrypted_data,
+            key_hex=key,
+        )
+    except ValueError as exc:
+        # Log only the exception type so neither the key nor decrypted content
+        # leaks into log output (PII / secret-in-logs policy).
+        log.warning(
+            "reports.import failed admin user_id=%s error_type=%s",
+            user.id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    finally:
+        # Best-effort: clear the key reference as soon as it is no longer needed.
+        key = ""
+
+    # --- Persist each report.json via Reports.insert ----------------------
+    report_ids: list[str] = []
+    for payload in payloads:
+        # Derive a human-readable name from the payload when available.
+        name = payload.get("name") or payload.get("filename") or "Imported report"
+        form = ReportForm(name=str(name)[:512], definition=payload)
+        inserted = await Reports.insert(owner_id=user.id, form=form)
+        if inserted is not None:
+            report_ids.append(inserted.id)
+
+    log.info(
+        "reports.import completed admin user_id=%s import_id=%s count=%d",
+        user.id,
+        import_id,
+        len(report_ids),
+    )
+
+    return ImportResponse(
+        import_id=import_id,
+        imported_count=len(report_ids),
+        report_ids=report_ids,
+    )
 
 
 ####################

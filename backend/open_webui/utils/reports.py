@@ -5,17 +5,25 @@ Kept intentionally self-contained so the report upload flow does not depend
 on the generic StorageProvider abstraction used by the rest of the app.
 """
 
+import io
 import ipaddress
+import json
 import logging
+import os
 import re
 import socket
+import tarfile
 import urllib.parse
+import uuid
+from pathlib import Path
 
 import boto3
 import httpx
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from Crypto.Cipher import AES
 
+from open_webui.env import DATA_DIR
 from open_webui.config import (
     S3_ACCESS_KEY_ID,
     S3_BUCKET_NAME,
@@ -305,3 +313,175 @@ async def deliver_report_bundle(
         len(response.content),
     )
     return response.status_code, body_excerpt
+
+
+# ---------------------------------------------------------------------------
+# Encrypted archive import
+# ---------------------------------------------------------------------------
+
+# Maximum encrypted upload size (100 MB).
+_MAX_IMPORT_BYTES = 100 * 1024 * 1024
+
+# AES-256-GCM wire format constants (matches pycryptodome defaults).
+_GCM_NONCE_LEN = 16
+_GCM_TAG_LEN = 16
+
+# Symmetric key must be exactly 64 hex characters (32 bytes = AES-256).
+_KEY_HEX_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+
+
+def _aes_gcm_decrypt(blob: bytes, key_bytes: bytes) -> bytes:
+    """
+    Decrypt an AES-256-GCM blob.
+
+    Wire format expected from the sending instance::
+
+        nonce (16 bytes) || ciphertext || GCM tag (16 bytes)
+
+    Raises ``ValueError`` if authentication fails or the payload is malformed.
+    """
+    min_len = _GCM_NONCE_LEN + _GCM_TAG_LEN + 1
+    if len(blob) < min_len:
+        raise ValueError("Encrypted payload is too short to be a valid AES-256-GCM blob.")
+
+    nonce = blob[:_GCM_NONCE_LEN]
+    tag = blob[-_GCM_TAG_LEN:]
+    ciphertext = blob[_GCM_NONCE_LEN:-_GCM_TAG_LEN]
+
+    cipher = AES.new(key_bytes, AES.MODE_GCM, nonce=nonce)
+    try:
+        plaintext = cipher.decrypt_and_verify(ciphertext, tag)
+    except (ValueError, KeyError) as exc:
+        raise ValueError(
+            "Decryption failed: authentication tag mismatch. "
+            "Verify that the correct symmetric key was supplied."
+        ) from exc
+    return plaintext
+
+
+def _safe_extractall(tar: tarfile.TarFile, dest: Path) -> None:
+    """
+    Extract every member of *tar* into *dest*, rejecting any path that would
+    escape the destination directory (directory-traversal attack prevention).
+
+    Rejected:
+    * Absolute paths.
+    * Symlinks and hard links.
+    * Any member whose resolved path is outside *dest*.
+    """
+    dest_resolved = dest.resolve()
+    for member in tar.getmembers():
+        if member.issym() or member.islnk():
+            raise ValueError(
+                f"Archive contains a link which is not permitted: {member.name!r}"
+            )
+        if os.path.isabs(member.name):
+            raise ValueError(
+                f"Archive contains an absolute path: {member.name!r}"
+            )
+        target = (dest / member.name).resolve()
+        try:
+            target.relative_to(dest_resolved)
+        except ValueError:
+            raise ValueError(
+                f"Archive member would escape the import directory: {member.name!r}"
+            )
+    tar.extractall(dest)
+
+
+def unpack_import_archive(
+    encrypted_data: bytes,
+    key_hex: str,
+) -> tuple[str, list[dict]]:
+    """
+    Decrypt an AES-256-GCM-encrypted ``.tar.gz`` archive, safely extract it
+    under ``DATA_DIR/reports/imports/{import_id}/``, and return every
+    ``report.json`` found inside as a list of parsed dicts.
+
+    Parameters
+    ----------
+    encrypted_data:
+        Raw encrypted bytes received from the multipart upload.
+    key_hex:
+        64-character hex string representing the 32-byte AES-256 key.
+        The caller must never log or store this value.
+
+    Returns
+    -------
+    tuple[str, list[dict]]
+        ``(import_id, report_payloads)`` — *import_id* is the UUID that names
+        the on-disk import directory; *report_payloads* is the ordered list of
+        parsed ``report.json`` objects found in the archive.
+
+    Raises
+    ------
+    ValueError
+        On any validation failure: bad key format, oversized payload,
+        decryption error, bad archive format, directory traversal, or
+        unparseable ``report.json``.
+    """
+    # --- Key validation (fail fast before touching the data) ---------------
+    if not _KEY_HEX_RE.match(key_hex):
+        raise ValueError(
+            "key must be exactly 64 hexadecimal characters (32 bytes, AES-256)."
+        )
+
+    # --- Size guard --------------------------------------------------------
+    if len(encrypted_data) > _MAX_IMPORT_BYTES:
+        raise ValueError(
+            f"Encrypted payload exceeds the {_MAX_IMPORT_BYTES // (1024 * 1024)} MB limit."
+        )
+
+    # --- Decrypt -----------------------------------------------------------
+    key_bytes = bytes.fromhex(key_hex)
+    plaintext = _aes_gcm_decrypt(encrypted_data, key_bytes)
+
+    # --- Verify gzip magic bytes -------------------------------------------
+    if len(plaintext) < 2 or plaintext[:2] != b'\x1f\x8b':
+        raise ValueError("Decrypted payload is not a valid gzip archive.")
+
+    # --- Create import directory and extract safely ------------------------
+    import_id = str(uuid.uuid4())
+    dest = Path(DATA_DIR) / "reports" / "imports" / import_id
+    dest.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(plaintext), mode="r:gz") as tar:
+            _safe_extractall(tar, dest)
+    except tarfile.TarError as exc:
+        raise ValueError(f"Failed to unpack archive: {exc}") from exc
+
+    log.info(
+        "unpack_import_archive extracted import_id=%s dest=%s",
+        import_id,
+        dest,
+    )
+
+    # --- Walk and collect every report.json --------------------------------
+    payloads: list[dict] = []
+    for dirpath, _dirs, filenames in os.walk(dest):
+        for fname in sorted(filenames):
+            if fname != "report.json":
+                continue
+            full_path = Path(dirpath) / fname
+            try:
+                raw = full_path.read_text(encoding="utf-8")
+                payload = json.loads(raw)
+            except (OSError, json.JSONDecodeError) as exc:
+                rel = full_path.relative_to(dest)
+                raise ValueError(
+                    f"Could not parse report.json at {rel}: {exc}"
+                ) from exc
+            if not isinstance(payload, dict):
+                rel = full_path.relative_to(dest)
+                raise ValueError(
+                    f"report.json at {rel} must be a JSON object, got {type(payload).__name__}."
+                )
+            payloads.append(payload)
+
+    log.info(
+        "unpack_import_archive found %d report.json files import_id=%s",
+        len(payloads),
+        import_id,
+    )
+    return import_id, payloads
