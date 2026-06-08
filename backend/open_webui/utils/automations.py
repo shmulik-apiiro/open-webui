@@ -14,10 +14,13 @@ Environment:
 """
 
 import asyncio
+import ipaddress
 import logging
 import os
 import random
+import socket
 import time
+import urllib.parse
 from datetime import datetime
 from typing import Optional
 from uuid import uuid4
@@ -38,6 +41,92 @@ log = logging.getLogger(__name__)
 
 SCHEDULER_POLL_INTERVAL = int(os.getenv('SCHEDULER_POLL_INTERVAL', os.getenv('AUTOMATION_POLL_INTERVAL', '10')))
 CALENDAR_ALERT_LOOKAHEAD_MINUTES = int(os.getenv('CALENDAR_ALERT_LOOKAHEAD_MINUTES', '10'))
+
+
+####################
+# Webhook Helpers
+####################
+
+# RFC1918, loopback, link-local, cloud metadata, and IPv6 private ranges.
+_PRIVATE_NETS = (
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('127.0.0.0/8'),
+    ipaddress.ip_network('0.0.0.0/8'),
+    ipaddress.ip_network('100.64.0.0/10'),
+    ipaddress.ip_network('169.254.0.0/16'),
+    ipaddress.ip_network('::1/128'),
+    ipaddress.ip_network('fc00::/7'),
+    ipaddress.ip_network('fe80::/10'),
+    ipaddress.ip_network('fd00:ec2::/32'),
+)
+
+_BLOCKED_NOTIFY_HOSTS = frozenset({
+    '169.254.169.254',
+    'metadata.google.internal',
+})
+
+
+async def validate_notify_url(url: str) -> None:
+    """Raise ValueError if url is not a safe HTTPS webhook target.
+
+    Enforces HTTPS, rejects cloud-metadata hostnames, and resolves the
+    host to block any IP in private / loopback / link-local ranges.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        raise ValueError('notify_url: invalid URL')
+
+    if parsed.scheme != 'https':
+        raise ValueError('notify_url must use HTTPS')
+
+    host = parsed.hostname
+    if not host:
+        raise ValueError('notify_url: missing host')
+
+    if host.lower() in _BLOCKED_NOTIFY_HOSTS:
+        raise ValueError('notify_url: host is not permitted')
+
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, None)
+    except socket.gaierror as exc:
+        raise ValueError(f'notify_url: could not resolve host ({exc})')
+
+    for _fam, _type, _proto, _canon, sockaddr in infos:
+        addr_str = sockaddr[0]
+        try:
+            addr = ipaddress.ip_address(addr_str)
+        except ValueError:
+            continue
+        if any(addr in net for net in _PRIVATE_NETS):
+            raise ValueError('notify_url: host resolves to a private or reserved address')
+
+
+async def _fire_webhook(automation_id: str, status: str, chat_id: Optional[str], notify_url: str) -> None:
+    """POST completion payload to the user-configured webhook URL.
+
+    Fire-and-forget: errors are logged and swallowed so a slow or broken
+    endpoint never blocks the scheduler.  The notify_url is not included
+    in any log output to avoid leaking credentials embedded in URLs.
+    """
+    import httpx
+
+    try:
+        await validate_notify_url(notify_url)
+    except ValueError as exc:
+        log.warning('Automation %s: skipping webhook — %s', automation_id, exc)
+        return
+
+    payload = {'automation_id': automation_id, 'status': status, 'chat_id': chat_id}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(notify_url, json=payload)
+            if resp.status_code >= 400:
+                log.warning('Automation %s: webhook returned HTTP %s', automation_id, resp.status_code)
+    except Exception:
+        log.warning('Automation %s: webhook call failed', automation_id, exc_info=True)
 
 
 ####################
@@ -354,10 +443,17 @@ async def execute_automation(app, automation: AutomationModel) -> None:
     session_id + chat_id + message_id → async task → pipeline handles everything
     (filters, model params, knowledge/RAG, tools, DB saves, webhooks).
     """
+    notify_url = automation.data.get('notify_url')
+
+    async def finish(status: str, chat_id: str = None, error: str = None) -> None:
+        await _record_run(automation.id, status, chat_id=chat_id, error=error)
+        if notify_url:
+            asyncio.create_task(_fire_webhook(automation.id, status, chat_id, notify_url))
+
     try:
         user = await Users.get_user_by_id(automation.user_id)
         if not user:
-            await _record_run(automation.id, 'error', error='User not found')
+            await finish('error', error='User not found')
             return
 
         prompt = prompt_template(automation.data['prompt'], user)
@@ -409,7 +505,7 @@ async def execute_automation(app, automation: AutomationModel) -> None:
         )
 
         if not chat:
-            await _record_run(automation.id, 'error', error='Failed to create chat')
+            await finish('error', error='Failed to create chat')
             return
 
         # Notify frontend to refresh chat list
@@ -478,11 +574,11 @@ async def execute_automation(app, automation: AutomationModel) -> None:
             room=f'user:{automation.user_id}',
         )
 
-        await _record_run(automation.id, 'success', chat_id=chat.id)
+        await finish('success', chat_id=chat.id)
 
     except Exception as e:
         log.exception(f'Automation {automation.id} failed')
-        await _record_run(automation.id, 'error', error=str(e)[:4000])
+        await finish('error', error=str(e)[:4000])
 
 
 ####################

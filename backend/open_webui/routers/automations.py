@@ -16,6 +16,7 @@ from open_webui.models.automations import (
 )
 from open_webui.utils.automations import (
     validate_rrule,
+    validate_notify_url,
     next_run_ns,
     next_n_runs_ns,
     execute_automation,
@@ -170,6 +171,15 @@ async def create_new_automation(
             detail=str(e),
         )
 
+    if form_data.data.notify_url:
+        try:
+            await validate_notify_url(form_data.data.notify_url)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e),
+            )
+
     await check_automation_limits(request, user, form_data.data.rrule, db, is_create=True)
 
     tz = user.timezone
@@ -219,6 +229,15 @@ async def update_automation_by_id(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
         )
+
+    if form_data.data.notify_url:
+        try:
+            await validate_notify_url(form_data.data.notify_url)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e),
+            )
 
     await check_automation_limits(request, user, form_data.data.rrule, db, is_create=False)
 

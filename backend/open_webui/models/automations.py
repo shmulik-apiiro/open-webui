@@ -23,7 +23,7 @@ class Automation(Base):
     id = Column(Text, primary_key=True)
     user_id = Column(Text, nullable=False)
     name = Column(Text, nullable=False)
-    data = Column(JSON, nullable=False)  # {prompt, model_id, rrule}
+    data = Column(JSON, nullable=False)  # {prompt, model_id, rrule, notify_url?}
     meta = Column(JSON, nullable=True)
     is_active = Column(Boolean, nullable=False, default=True)
     last_run_at = Column(BigInteger, nullable=True)
@@ -66,6 +66,7 @@ class AutomationData(BaseModel):
     model_id: str
     rrule: str
     terminal: Optional[AutomationTerminalConfig] = None
+    notify_url: Optional[str] = None
 
 
 class AutomationModel(BaseModel):
