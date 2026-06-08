@@ -321,3 +321,29 @@ async def get_automation_runs(
     automation = await Automations.get_by_id(id, db=db)
     check_automation_access(automation, user)
     return await AutomationRuns.get_by_automation(id, skip=skip, limit=limit, db=db)
+
+
+############################
+# SearchAutomationRuns
+############################
+
+
+@router.get('/{id}/runs/search', response_model=list[AutomationRunModel])
+async def search_automation_runs(
+    request: Request,
+    id: str,
+    q: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    await check_automations_permission(request, user)
+    automation = await Automations.get_by_id(id, db=db)
+    check_automation_access(automation, user)
+    try:
+        return await AutomationRuns.search_runs(id, q, db=db)
+    except ValueError as e:
+        log.warning("search_automation_runs: invalid query for automation %s: %s", id, e)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )

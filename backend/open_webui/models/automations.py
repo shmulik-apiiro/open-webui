@@ -1,15 +1,133 @@
+import re
 import time
 import logging
 from typing import Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Column, Text, JSON, Boolean, BigInteger, Index, select, or_, func, cast, String, delete, update
+from sqlalchemy import Column, Text, JSON, Boolean, BigInteger, Index, select, or_, func, cast, String, delete, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.internal.db import Base, get_async_db_context
 
 log = logging.getLogger(__name__)
+
+
+####################
+# Run search query parser
+####################
+
+_ALLOWED_RUN_COLUMNS = frozenset({'status', 'error'})
+
+# Tokenizer: quoted strings, two-char ops, single-char ops/parens, identifiers, anything else
+_RUN_SEARCH_TOKEN_RE = re.compile(
+    r"'(?:[^']|'')*'"   # single-quoted string (SQL-style, '' = escaped ')
+    r"|!=|<>"            # two-char operators
+    r"|[=()]"            # single-char: = ( )
+    r"|[A-Za-z_]\w*"    # identifier or keyword
+    r"|\S+",             # unrecognized (will cause a parse error)
+    re.IGNORECASE,
+)
+
+
+def _parse_run_search_query(q: str) -> tuple[str, dict]:
+    """
+    Parse a simple filter expression into (sql_fragment, bind_params).
+
+    Grammar:
+      expr      := term (('AND' | 'OR') term)*
+      term      := '(' expr ')' | condition
+      condition := column op string_literal
+      column    := 'status' | 'error'
+      op        := '=' | '!=' | '<>' | 'LIKE' | 'NOT' 'LIKE'
+
+    Returns a SQL fragment with named bind parameters (:p0, :p1, …) and
+    the corresponding params dict.  Raises ValueError on any invalid input.
+    """
+    tokens = _RUN_SEARCH_TOKEN_RE.findall(q.strip())
+    if not tokens:
+        raise ValueError("Empty search expression")
+
+    params: dict[str, str] = {}
+    pos = [0]
+
+    def peek() -> Optional[str]:
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def consume() -> str:
+        t = tokens[pos[0]]
+        pos[0] += 1
+        return t
+
+    def expect_string() -> str:
+        t = peek()
+        if t is None or not (t.startswith("'") and t.endswith("'") and len(t) >= 2):
+            raise ValueError(f"Expected quoted string literal, got {t!r}")
+        consume()
+        return t[1:-1].replace("''", "'")
+
+    def parse_condition() -> str:
+        col = peek()
+        if col is None:
+            raise ValueError("Unexpected end of expression; expected column name")
+        if col.lower() not in _ALLOWED_RUN_COLUMNS:
+            raise ValueError(
+                f"Unknown column {col!r}; allowed columns: {sorted(_ALLOWED_RUN_COLUMNS)}"
+            )
+        consume()
+
+        op_tok = peek()
+        if op_tok is None:
+            raise ValueError(f"Expected operator after column {col!r}")
+        op_upper = op_tok.upper()
+
+        if op_upper == 'NOT':
+            consume()
+            like_tok = peek()
+            if like_tok is None or like_tok.upper() != 'LIKE':
+                raise ValueError("Expected LIKE after NOT")
+            consume()
+            op = 'NOT LIKE'
+        elif op_upper in ('LIKE', '=', '!=', '<>'):
+            consume()
+            op = op_upper
+        else:
+            raise ValueError(f"Unsupported operator {op_tok!r}")
+
+        val = expect_string()
+        param_name = f'p{len(params)}'
+        params[param_name] = val
+        return f'{col.lower()} {op} :{param_name}'
+
+    def parse_term() -> str:
+        if peek() == '(':
+            consume()
+            inner = parse_expr()
+            if peek() != ')':
+                raise ValueError("Expected closing ')'")
+            consume()
+            return f'({inner})'
+        return parse_condition()
+
+    def parse_expr() -> str:
+        left = parse_term()
+        while True:
+            t = peek()
+            if t is None:
+                break
+            tu = t.upper()
+            if tu in ('AND', 'OR'):
+                consume()
+                right = parse_term()
+                left = f'{left} {tu} {right}'
+            else:
+                break
+        return left
+
+    sql_fragment = parse_expr()
+    if pos[0] < len(tokens):
+        raise ValueError(f"Unexpected token {tokens[pos[0]]!r} near position {pos[0]}")
+    return sql_fragment, params
 
 
 ####################
@@ -384,6 +502,35 @@ class AutomationRunTable:
             )
             rows = result.scalars().all()
             return [AutomationRunModel.model_validate(r) for r in rows]
+
+    async def search_runs(
+        self,
+        automation_id: str,
+        q: str,
+        db: Optional[AsyncSession] = None,
+    ) -> list[AutomationRunModel]:
+        """
+        Return up to 200 runs for automation_id whose status or error matches
+        the caller-supplied filter expression q.
+
+        q supports: column op 'value' [AND|OR ...] with optional parentheses.
+        Allowed columns: status, error.  Allowed ops: =, !=, <>, LIKE, NOT LIKE.
+        All user-supplied values are bound as parameters — q is never interpolated
+        directly into SQL.
+        """
+        where_fragment, params = _parse_run_search_query(q)
+        params['_aid'] = automation_id
+        sql = text(
+            "SELECT id, automation_id, chat_id, status, error, created_at "
+            "FROM automation_run "
+            f"WHERE automation_id = :_aid AND ({where_fragment}) "
+            "ORDER BY created_at DESC "
+            "LIMIT 200"
+        )
+        async with get_async_db_context(db) as db:
+            result = await db.execute(sql, params)
+            rows = result.mappings().all()
+            return [AutomationRunModel.model_validate(dict(r)) for r in rows]
 
     async def delete_by_automation(self, automation_id: str, db: Optional[AsyncSession] = None) -> int:
         async with get_async_db_context(db) as db:
