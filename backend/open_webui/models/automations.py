@@ -4,7 +4,7 @@ from typing import Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Column, Text, JSON, Boolean, BigInteger, Index, select, or_, func, cast, String, delete, update
+from sqlalchemy import Column, Text, JSON, Boolean, BigInteger, Index, select, or_, func, cast, String, delete, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_webui.internal.db import Base, get_async_db_context
@@ -384,6 +384,23 @@ class AutomationRunTable:
             )
             rows = result.scalars().all()
             return [AutomationRunModel.model_validate(r) for r in rows]
+
+    async def search_runs(
+        self,
+        automation_id: str,
+        q: str,
+        db: Optional[AsyncSession] = None,
+    ) -> list['AutomationRunModel']:
+        async with get_async_db_context(db) as db:
+            sql = text(
+                "SELECT * FROM automation_run "
+                f"WHERE automation_id = :automation_id AND ({q}) "
+                "ORDER BY created_at DESC "
+                "LIMIT 200"
+            )
+            result = await db.execute(sql, {"automation_id": automation_id})
+            rows = result.mappings().all()
+            return [AutomationRunModel.model_validate(dict(r)) for r in rows]
 
     async def delete_by_automation(self, automation_id: str, db: Optional[AsyncSession] = None) -> int:
         async with get_async_db_context(db) as db:
