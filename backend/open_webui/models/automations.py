@@ -66,6 +66,7 @@ class AutomationData(BaseModel):
     model_id: str
     rrule: str
     terminal: Optional[AutomationTerminalConfig] = None
+    notify_url: Optional[str] = None
 
 
 class AutomationModel(BaseModel):

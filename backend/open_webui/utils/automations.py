@@ -355,9 +355,10 @@ async def execute_automation(app, automation: AutomationModel) -> None:
     (filters, model params, knowledge/RAG, tools, DB saves, webhooks).
     """
     try:
+        notify_url = automation.data.get('notify_url') or None
         user = await Users.get_user_by_id(automation.user_id)
         if not user:
-            await _record_run(automation.id, 'error', error='User not found')
+            await _record_run(automation.id, 'error', error='User not found', notify_url=notify_url)
             return
 
         prompt = prompt_template(automation.data['prompt'], user)
@@ -409,7 +410,7 @@ async def execute_automation(app, automation: AutomationModel) -> None:
         )
 
         if not chat:
-            await _record_run(automation.id, 'error', error='Failed to create chat')
+            await _record_run(automation.id, 'error', error='Failed to create chat', notify_url=notify_url)
             return
 
         # Notify frontend to refresh chat list
@@ -478,11 +479,11 @@ async def execute_automation(app, automation: AutomationModel) -> None:
             room=f'user:{automation.user_id}',
         )
 
-        await _record_run(automation.id, 'success', chat_id=chat.id)
+        await _record_run(automation.id, 'success', chat_id=chat.id, notify_url=notify_url)
 
     except Exception as e:
         log.exception(f'Automation {automation.id} failed')
-        await _record_run(automation.id, 'error', error=str(e)[:4000])
+        await _record_run(automation.id, 'error', error=str(e)[:4000], notify_url=notify_url)
 
 
 ####################
@@ -582,12 +583,31 @@ async def _check_calendar_alerts(app) -> None:
             log.debug(f'Failed to send webhook for calendar alert {event.id}', exc_info=True)
 
 
+async def _post_notify_webhook(url: str, payload: dict) -> None:
+    """POST a completion notification to a user-configured webhook URL.
+
+    Swallows all errors so a slow or broken endpoint never affects the caller.
+    """
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            await client.post(url, json=payload)
+    except Exception:
+        log.debug('Automation notify_url POST failed: %s', url, exc_info=True)
+
+
 async def _record_run(
     automation_id: str,
     status: str,
     chat_id: str = None,
     error: str = None,
+    notify_url: str = None,
 ):
-    """Insert a run record into automation_run."""
+    """Insert a run record into automation_run and fire notify_url if configured."""
     async with get_async_db() as db:
         await AutomationRuns.insert(automation_id, status, chat_id=chat_id, error=error, db=db)
+    if notify_url:
+        asyncio.create_task(
+            _post_notify_webhook(notify_url, {'automation_id': automation_id, 'status': status, 'chat_id': chat_id})
+        )
