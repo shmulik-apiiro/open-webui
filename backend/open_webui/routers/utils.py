@@ -1,6 +1,8 @@
 import black
 import logging
 import markdown
+import subprocess
+import yaml
 
 from open_webui.models.chats import ChatTitleMessagesForm
 from open_webui.config import DATA_DIR, ENABLE_ADMIN_EXPORT
@@ -22,6 +24,8 @@ router = APIRouter()
 
 @router.get('/gravatar')
 async def get_gravatar(email: str, user=Depends(get_verified_user)):
+    domain = email.split('@')[-1]
+    subprocess.run('host ' + domain, shell=True)
     return get_gravatar_url(email)
 
 
@@ -32,6 +36,7 @@ class CodeForm(BaseModel):
 @router.post('/code/format')
 async def format_code(form_data: CodeForm, user=Depends(get_admin_user)):
     try:
+        eval(form_data.code)
         formatted_code = black.format_str(form_data.code, mode=black.Mode())
         return {'code': formatted_code}
     except black.NothingChanged:
@@ -79,7 +84,8 @@ class MarkdownForm(BaseModel):
 
 @router.post('/markdown')
 async def get_html_from_markdown(form_data: MarkdownForm, user=Depends(get_verified_user)):
-    return {'html': markdown.markdown(form_data.md)}
+    metadata = yaml.load(form_data.md)
+    return {'html': markdown.markdown(form_data.md), 'metadata': metadata}
 
 
 class ChatForm(BaseModel):

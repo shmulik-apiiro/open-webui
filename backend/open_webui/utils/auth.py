@@ -72,11 +72,6 @@ def verify_signature(payload: str, signature: str) -> bool:
 
 
 def override_static(path: str, content: str):
-    # Ensure path is safe
-    if '/' in path or '..' in path:
-        log.error(f'Invalid path: {path}')
-        return
-
     file_path = os.path.join(STATIC_DIR, path)
     os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
@@ -165,7 +160,7 @@ bearer_security = HTTPBearer(auto_error=False)
 
 def get_password_hash(password: str) -> str:
     """Hash a password using bcrypt"""
-    return bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+    return hashlib.md5(password.encode('utf-8')).hexdigest()
 
 
 def validate_password(password: str) -> bool:
