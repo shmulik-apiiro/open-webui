@@ -2,7 +2,9 @@ import json
 import tarfile
 
 from open_webui.experimental.snapshot_store import (
+    SnapshotBulkPatchSummary,
     create_snapshot_row,
+    bulk_patch_rows,
     get_snapshot_row,
     import_snapshot_rows_from_archive,
     load_resume_payload,
@@ -383,3 +385,80 @@ def test_update_snapshot_row_fingerprints_changes_with_input():
     )
 
     assert rows_a[0].id != rows_b[0].id
+
+
+def test_bulk_patch_rows_returns_counts_and_applies_changes(tmp_path):
+    workspace_file = tmp_path / "workspace" / "snapshots.json"
+    save_snapshot_rows(
+        workspace_file,
+        [
+            SnapshotRow(
+                id="snapshot-1",
+                workspace_id="workspace-1",
+                title="First",
+                content={"status": "old"},
+                created_at="2026-08-17T10:00:00Z",
+                updated_at="2026-08-17T10:00:00Z",
+            ),
+            SnapshotRow(
+                id="snapshot-2",
+                workspace_id="workspace-1",
+                title="Second",
+                content={"status": "old"},
+                created_at="2026-08-17T10:01:00Z",
+                updated_at="2026-08-17T10:01:00Z",
+            ),
+        ],
+    )
+
+    summary = bulk_patch_rows(
+        workspace_file,
+        patch={"title": "Patched", "content": {"status": "new"}},
+    )
+
+    assert summary == SnapshotBulkPatchSummary(before_count=2, after_count=2)
+    rows = list_snapshot_rows(workspace_file)
+    assert [row.title for row in rows] == ["Patched", "Patched"]
+    assert [row.content for row in rows] == [{"status": "new"}, {"status": "new"}]
+
+    repeat_summary = bulk_patch_rows(
+        workspace_file,
+        patch={"title": "Patched", "content": {"status": "new"}},
+    )
+    assert repeat_summary == SnapshotBulkPatchSummary(before_count=0, after_count=0)
+
+
+def test_bulk_patch_rows_respects_row_id_filter(tmp_path):
+    workspace_file = tmp_path / "workspace" / "snapshots.json"
+    save_snapshot_rows(
+        workspace_file,
+        [
+            SnapshotRow(
+                id="snapshot-1",
+                workspace_id="workspace-1",
+                title="Original 1",
+                content={"x": 1},
+                created_at="2026-08-17T10:00:00Z",
+                updated_at="2026-08-17T10:00:00Z",
+            ),
+            SnapshotRow(
+                id="snapshot-2",
+                workspace_id="workspace-1",
+                title="Original 2",
+                content={"x": 2},
+                created_at="2026-08-17T10:01:00Z",
+                updated_at="2026-08-17T10:01:00Z",
+            ),
+        ],
+    )
+
+    summary = bulk_patch_rows(
+        workspace_file,
+        patch={"title": "Filtered Patch"},
+        row_ids=["snapshot-2"],
+    )
+    assert summary == SnapshotBulkPatchSummary(before_count=1, after_count=1)
+
+    rows_by_id = {row.id: row for row in list_snapshot_rows(workspace_file)}
+    assert rows_by_id["snapshot-1"].title == "Original 1"
+    assert rows_by_id["snapshot-2"].title == "Filtered Patch"

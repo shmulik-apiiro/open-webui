@@ -28,6 +28,12 @@ class SnapshotImportSummary:
     skipped: int = 0
 
 
+@dataclass
+class SnapshotBulkPatchSummary:
+    before_count: int = 0
+    after_count: int = 0
+
+
 def update_snapshot_row_fingerprints(
     rows: list[SnapshotRow], *, branch: str, base_sha: str, step_ids: list[str]
 ) -> None:
@@ -151,6 +157,48 @@ def update_snapshot_row(
         save_snapshot_rows(workspace_file, rows)
         return updated_row
     return None
+
+
+def bulk_patch_rows(
+    workspace_file: str | Path,
+    *,
+    patch: dict[str, Any],
+    row_ids: list[str] | None = None,
+) -> SnapshotBulkPatchSummary:
+    rows = load_snapshot_rows(workspace_file)
+    before_count = 0
+    after_count = 0
+
+    allowed_fields = {"workspace_id", "title", "content", "created_at", "updated_at"}
+    patch_payload = {key: value for key, value in patch.items() if key in allowed_fields}
+    if not patch_payload:
+        return SnapshotBulkPatchSummary(before_count=0, after_count=0)
+
+    filtered_row_ids = set(row_ids) if row_ids is not None else None
+    updated_rows = rows[:]
+    for index, row in enumerate(rows):
+        if filtered_row_ids is not None and row.id not in filtered_row_ids:
+            continue
+
+        row_has_change = False
+        replacements: dict[str, Any] = {}
+        for field, value in patch_payload.items():
+            if getattr(row, field) != value:
+                row_has_change = True
+            replacements[field] = value
+
+        if not row_has_change:
+            continue
+
+        before_count += 1
+        updated_row = replace(row, **replacements)
+        if updated_row != row:
+            after_count += 1
+        updated_rows[index] = updated_row
+
+    if after_count:
+        save_snapshot_rows(workspace_file, updated_rows)
+    return SnapshotBulkPatchSummary(before_count=before_count, after_count=after_count)
 
 
 def import_snapshot_rows_from_archive(
