@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import tarfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -221,3 +222,64 @@ def update_snapshot(
         return row
     raise KeyError("snapshot not found")
 
+
+@dataclass(slots=True)
+class SnapshotImportCounts:
+    added: int
+    updated: int
+    skipped: int
+
+
+def import_snapshots_from_archive(
+    workspace_file: str | Path, archive_file: str | Path, user_id: str
+) -> SnapshotImportCounts:
+    user_id = _validate_identifier(user_id, "user_id", _USER_ID_PATTERN, 128)
+    rows = _read_rows(workspace_file)
+    row_index = {row.id: idx for idx, row in enumerate(rows)}
+    counts = SnapshotImportCounts(added=0, updated=0, skipped=0)
+
+    with tarfile.open(archive_file, mode="r:gz") as archive:
+        for member in archive.getmembers():
+            if not member.isfile() or not member.name.endswith(".json"):
+                continue
+
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                counts.skipped += 1
+                continue
+
+            payload = json.load(extracted)
+            if not isinstance(payload, dict):
+                raise ValueError("snapshot row must be an object")
+            incoming = SnapshotRow.from_dict(payload)
+
+            if incoming.user_id != user_id:
+                raise PermissionError("snapshot does not belong to user")
+
+            existing_idx = row_index.get(incoming.id)
+            if existing_idx is None:
+                rows.append(incoming)
+                row_index[incoming.id] = len(rows) - 1
+                counts.added += 1
+                continue
+
+            existing = rows[existing_idx]
+            if incoming.updated_at <= existing.updated_at:
+                counts.skipped += 1
+                continue
+
+            incoming.created_at = existing.created_at
+            rows[existing_idx] = incoming
+            counts.updated += 1
+
+    _write_rows(workspace_file, rows)
+    log.info(
+        "Imported snapshots from archive",
+        extra={
+            "user_id": _sanitize_for_log(user_id),
+            "added": counts.added,
+            "updated": counts.updated,
+            "skipped": counts.skipped,
+        },
+    )
+    return counts
