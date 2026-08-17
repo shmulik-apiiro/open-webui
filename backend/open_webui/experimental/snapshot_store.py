@@ -1,0 +1,223 @@
+import json
+import logging
+import re
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+log = logging.getLogger(__name__)
+
+_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_USER_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@:-]{0,127}$")
+_PII_KEYS = {"email", "phone", "ssn", "address", "name", "full_name"}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sanitize_for_log(value: str) -> str:
+    return "".join(ch for ch in value if ch >= " " and ch not in "\x7f")
+
+
+def _validate_identifier(value: str, field_name: str, pattern: re.Pattern[str], max_len: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if len(value) == 0 or len(value) > max_len:
+        raise ValueError(f"{field_name} length is invalid")
+    if not pattern.fullmatch(value):
+        raise ValueError(f"{field_name} contains invalid characters")
+    return value
+
+
+def _validate_tags(tags: list[str]) -> list[str]:
+    if not isinstance(tags, list):
+        raise ValueError("tags must be a list of strings")
+    validated: list[str] = []
+    for tag in tags:
+        if not isinstance(tag, str):
+            raise ValueError("tag must be a string")
+        if not tag or len(tag) > 64:
+            raise ValueError("tag length is invalid")
+        if not _ID_PATTERN.fullmatch(tag):
+            raise ValueError("tag contains invalid characters")
+        validated.append(tag)
+    return validated
+
+
+def _validate_data(data: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("data must be an object")
+    try:
+        serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("data must be JSON-serializable") from exc
+    if len(serialized) > 200_000:
+        raise ValueError("data payload is too large")
+    return data
+
+
+def _validate_iso_timestamp(value: str, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) > 64:
+        raise ValueError(f"{field_name} must be an ISO timestamp string")
+    timestamp = value.replace("Z", "+00:00")
+    try:
+        datetime.fromisoformat(timestamp)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a valid ISO timestamp") from exc
+    return value
+
+
+@dataclass(slots=True)
+class SnapshotRow:
+    id: str
+    user_id: str
+    name: str
+    data: dict[str, Any]
+    tags: list[str]
+    created_at: str
+    updated_at: str
+
+    def validate(self) -> "SnapshotRow":
+        self.id = _validate_identifier(self.id, "id", _ID_PATTERN, 64)
+        self.user_id = _validate_identifier(self.user_id, "user_id", _USER_ID_PATTERN, 128)
+        if not isinstance(self.name, str):
+            raise ValueError("name must be a string")
+        if not self.name or len(self.name) > 256:
+            raise ValueError("name length is invalid")
+        self.name = self.name.strip()
+        self.data = _validate_data(self.data)
+        self.tags = _validate_tags(self.tags)
+        self.created_at = _validate_iso_timestamp(self.created_at, "created_at")
+        self.updated_at = _validate_iso_timestamp(self.updated_at, "updated_at")
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "SnapshotRow":
+        if not isinstance(payload, dict):
+            raise ValueError("snapshot row must be an object")
+        return cls(
+            id=payload.get("id", ""),
+            user_id=payload.get("user_id", ""),
+            name=payload.get("name", ""),
+            data=payload.get("data", {}),
+            tags=payload.get("tags", []),
+            created_at=payload.get("created_at", ""),
+            updated_at=payload.get("updated_at", ""),
+        ).validate()
+
+
+def _redact_pii(data: dict[str, Any]) -> dict[str, Any]:
+    redacted: dict[str, Any] = {}
+    for key, value in data.items():
+        if key.lower() in _PII_KEYS:
+            redacted[key] = "***"
+        else:
+            redacted[key] = value
+    return redacted
+
+
+def _read_rows(workspace_file: str | Path) -> list[SnapshotRow]:
+    path = Path(workspace_file)
+    if not path.exists():
+        return []
+    with path.open("r", encoding="utf-8") as f:
+        loaded = json.load(f)
+    if not isinstance(loaded, list):
+        raise ValueError("snapshot workspace must contain a list")
+    return [SnapshotRow.from_dict(item) for item in loaded]
+
+
+def _write_rows(workspace_file: str | Path, rows: list[SnapshotRow]) -> None:
+    path = Path(workspace_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = [row.validate().to_dict() for row in rows]
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def create_snapshot(
+    workspace_file: str | Path,
+    user_id: str,
+    name: str,
+    data: dict[str, Any],
+    tags: list[str] | None = None,
+) -> SnapshotRow:
+    now = _utc_now_iso()
+    row = SnapshotRow(
+        id=f"snap_{uuid4().hex[:24]}",
+        user_id=user_id,
+        name=name,
+        data=data,
+        tags=tags or [],
+        created_at=now,
+        updated_at=now,
+    ).validate()
+    rows = _read_rows(workspace_file)
+    rows.append(row)
+    _write_rows(workspace_file, rows)
+    log.info("Created snapshot", extra={"snapshot_id": row.id, "user_id": _sanitize_for_log(user_id)})
+    return row
+
+
+def list_snapshots(workspace_file: str | Path, user_id: str) -> list[SnapshotRow]:
+    user_id = _validate_identifier(user_id, "user_id", _USER_ID_PATTERN, 128)
+    rows = _read_rows(workspace_file)
+    return [row for row in rows if row.user_id == user_id]
+
+
+def get_snapshot(workspace_file: str | Path, snapshot_id: str, user_id: str) -> SnapshotRow:
+    snapshot_id = _validate_identifier(snapshot_id, "snapshot_id", _ID_PATTERN, 64)
+    user_id = _validate_identifier(user_id, "user_id", _USER_ID_PATTERN, 128)
+    for row in _read_rows(workspace_file):
+        if row.id == snapshot_id:
+            if row.user_id != user_id:
+                raise PermissionError("snapshot does not belong to user")
+            return row
+    raise KeyError("snapshot not found")
+
+
+def update_snapshot(
+    workspace_file: str | Path,
+    snapshot_id: str,
+    user_id: str,
+    *,
+    name: str | None = None,
+    data: dict[str, Any] | None = None,
+    tags: list[str] | None = None,
+) -> SnapshotRow:
+    snapshot_id = _validate_identifier(snapshot_id, "snapshot_id", _ID_PATTERN, 64)
+    user_id = _validate_identifier(user_id, "user_id", _USER_ID_PATTERN, 128)
+
+    rows = _read_rows(workspace_file)
+    for index, row in enumerate(rows):
+        if row.id != snapshot_id:
+            continue
+        if row.user_id != user_id:
+            raise PermissionError("snapshot does not belong to user")
+        if name is not None:
+            row.name = name
+        if data is not None:
+            row.data = data
+        if tags is not None:
+            row.tags = tags
+        row.updated_at = _utc_now_iso()
+        row.validate()
+        rows[index] = row
+        _write_rows(workspace_file, rows)
+        log.info(
+            "Updated snapshot",
+            extra={
+                "snapshot_id": row.id,
+                "user_id": _sanitize_for_log(user_id),
+                "data": _redact_pii(row.data),
+            },
+        )
+        return row
+    raise KeyError("snapshot not found")
+
