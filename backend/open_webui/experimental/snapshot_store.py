@@ -364,6 +364,94 @@ class SnapshotImportCounts:
     skipped: int
 
 
+@dataclass(slots=True)
+class SnapshotBulkPatchCounts:
+    matched: int
+    changed: int
+
+
+def bulk_patch_rows(
+    workspace_file: str | Path,
+    user_id: str,
+    patch_payload: dict[str, Any],
+    *,
+    row_ids: list[str] | None = None,
+) -> SnapshotBulkPatchCounts:
+    user_id = _validate_identifier(user_id, "user_id", _USER_ID_PATTERN, 128)
+    if not isinstance(patch_payload, dict):
+        raise ValueError("patch payload must be an object")
+    if not patch_payload:
+        raise ValueError("patch payload must not be empty")
+    if len(patch_payload) > 8:
+        raise ValueError("patch payload contains too many fields")
+
+    allowed_patch_fields = {"name", "data", "tags"}
+    unknown_fields = set(patch_payload.keys()) - allowed_patch_fields
+    if unknown_fields:
+        raise ValueError("patch payload contains unsupported fields")
+
+    patch: dict[str, Any] = {}
+    if "name" in patch_payload:
+        name = patch_payload["name"]
+        if not isinstance(name, str):
+            raise ValueError("name must be a string")
+        if not name.strip() or len(name.strip()) > 256:
+            raise ValueError("name length is invalid")
+        patch["name"] = name
+    if "data" in patch_payload:
+        patch["data"] = _validate_data(patch_payload["data"])
+    if "tags" in patch_payload:
+        patch["tags"] = _validate_tags(patch_payload["tags"])
+
+    if row_ids is not None:
+        if not isinstance(row_ids, list):
+            raise ValueError("row_ids must be a list of identifiers")
+        if len(row_ids) > 1000:
+            raise ValueError("row_ids contains too many values")
+        if len(set(row_ids)) != len(row_ids):
+            raise ValueError("row_ids must not contain duplicates")
+        validated_row_ids = {
+            _validate_identifier(row_id, "row_id", _ID_PATTERN, 64) for row_id in row_ids
+        }
+    else:
+        validated_row_ids = None
+
+    rows = _read_rows(workspace_file)
+    changed = 0
+    matched = 0
+    now = _utc_now_iso()
+    for idx, row in enumerate(rows):
+        if row.user_id != user_id:
+            continue
+        if validated_row_ids is not None and row.id not in validated_row_ids:
+            continue
+        matched += 1
+
+        original = row.to_dict()
+        if "name" in patch:
+            row.name = patch["name"]
+        if "data" in patch:
+            row.data = patch["data"]
+        if "tags" in patch:
+            row.tags = patch["tags"]
+        if row.to_dict() != original:
+            row.updated_at = now
+            changed += 1
+        row.validate()
+        rows[idx] = row
+
+    _write_rows(workspace_file, rows)
+    log.info(
+        "Patched snapshot rows",
+        extra={
+            "user_id": _sanitize_for_log(user_id),
+            "matched": matched,
+            "changed": changed,
+        },
+    )
+    return SnapshotBulkPatchCounts(matched=matched, changed=changed)
+
+
 def import_snapshots_from_archive(
     workspace_file: str | Path, archive_file: str | Path, user_id: str
 ) -> SnapshotImportCounts:

@@ -351,3 +351,74 @@ def test_apply_deterministic_snapshot_fingerprints_changes_with_inputs(tmp_path)
     assert id_main != id_feature
     assert id_main != id_sha
     assert id_main != id_step
+
+
+def test_bulk_patch_rows_returns_counts_and_is_deterministic(tmp_path):
+    workspace_file = tmp_path / "snapshots.json"
+    first = snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_123",
+        name="First",
+        data={"topic": "one"},
+        tags=["draft"],
+    )
+    second = snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_123",
+        name="Second",
+        data={"topic": "two"},
+        tags=["draft"],
+    )
+
+    counts = snapshot_store.bulk_patch_rows(
+        workspace_file,
+        "user_123",
+        {"tags": ["final"], "data": {"topic": "patched"}},
+    )
+    assert counts.matched == 2
+    assert counts.changed == 2
+
+    patched = snapshot_store.list_snapshots(workspace_file, "user_123")
+    assert [row.tags for row in patched] == [["final"], ["final"]]
+    assert [row.data for row in patched] == [{"topic": "patched"}, {"topic": "patched"}]
+
+    second_counts = snapshot_store.bulk_patch_rows(
+        workspace_file,
+        "user_123",
+        {"tags": ["final"], "data": {"topic": "patched"}},
+    )
+    assert second_counts.matched == 2
+    assert second_counts.changed == 0
+    assert first.id != second.id
+
+
+def test_bulk_patch_rows_with_row_id_filter(tmp_path):
+    workspace_file = tmp_path / "snapshots.json"
+    target = snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_123",
+        name="Target",
+        data={"topic": "x"},
+        tags=["draft"],
+    )
+    untouched = snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_123",
+        name="Untouched",
+        data={"topic": "y"},
+        tags=["draft"],
+    )
+
+    counts = snapshot_store.bulk_patch_rows(
+        workspace_file,
+        "user_123",
+        {"name": "Patched Name"},
+        row_ids=[target.id],
+    )
+    assert counts.matched == 1
+    assert counts.changed == 1
+
+    reloaded_target = snapshot_store.get_snapshot(workspace_file, target.id, "user_123")
+    reloaded_untouched = snapshot_store.get_snapshot(workspace_file, untouched.id, "user_123")
+    assert reloaded_target.name == "Patched Name"
+    assert reloaded_untouched.name == "Untouched"
