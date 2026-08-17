@@ -240,3 +240,22 @@ def test_query_snapshots_rejects_invalid_filter_and_paging(tmp_path):
             assert False, f"Expected ValueError for {kwargs}"
         except ValueError:
             pass
+
+
+def test_resume_payload_round_trip(tmp_path):
+    workspace_dir = tmp_path / "workspace"
+    payload = {
+        "selected_chat_id": "chat_123",
+        "selected_model_id": "model_abc",
+        "selected_files": ["file_1", "file_2"],
+    }
+
+    snapshot_store.save_resume_payload(workspace_dir, payload)
+    loaded = snapshot_store.load_resume_payload(workspace_dir)
+
+    assert loaded == payload
+
+
+def test_load_resume_payload_missing_file_returns_none(tmp_path):
+    workspace_dir = tmp_path / "workspace"
+    assert snapshot_store.load_resume_payload(workspace_dir) is None

@@ -203,6 +203,33 @@ def _write_rows(workspace_file: str | Path, rows: list[SnapshotRow]) -> None:
         json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True)
 
 
+def _resume_payload_file(workspace_dir: str | Path) -> Path:
+    return Path(workspace_dir) / "resume_payload.json"
+
+
+def save_resume_payload(workspace_dir: str | Path, payload: dict[str, Any]) -> None:
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    validated_payload = _validate_data(payload)
+    path = _resume_payload_file(workspace_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(validated_payload, f, ensure_ascii=False, indent=2, sort_keys=True)
+    path.chmod(0o600)
+    log.info("Saved resume payload", extra={"workspace_dir": _sanitize_for_log(str(path.parent))})
+
+
+def load_resume_payload(workspace_dir: str | Path) -> dict[str, Any] | None:
+    path = _resume_payload_file(workspace_dir)
+    if not path.exists():
+        return None
+    with path.open("r", encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict):
+        raise ValueError("resume payload must be an object")
+    return _validate_data(payload)
+
+
 def create_snapshot(
     workspace_file: str | Path,
     user_id: str,
