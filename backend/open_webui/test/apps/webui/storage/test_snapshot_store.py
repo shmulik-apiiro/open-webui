@@ -259,3 +259,95 @@ def test_resume_payload_round_trip(tmp_path):
 def test_load_resume_payload_missing_file_returns_none(tmp_path):
     workspace_dir = tmp_path / "workspace"
     assert snapshot_store.load_resume_payload(workspace_dir) is None
+
+
+def test_apply_deterministic_snapshot_fingerprints_is_stable(tmp_path):
+    rows = [
+        snapshot_store.SnapshotRow(
+            id="snap_placeholder1",
+            user_id="user_123",
+            name="A",
+            data={"k": 1},
+            tags=[],
+            created_at="2026-01-01T00:00:00Z",
+            updated_at="2026-01-01T00:00:00Z",
+        ).validate(),
+        snapshot_store.SnapshotRow(
+            id="snap_placeholder2",
+            user_id="user_456",
+            name="B",
+            data={"k": 2},
+            tags=[],
+            created_at="2026-01-01T00:00:00Z",
+            updated_at="2026-01-01T00:00:00Z",
+        ).validate(),
+    ]
+
+    snapshot_store.apply_deterministic_snapshot_fingerprints(
+        rows,
+        branch="main",
+        base_sha="abc123def456",
+        step_ids=["step-2", "step-1"],
+    )
+    first_pass = [row.id for row in rows]
+
+    snapshot_store.apply_deterministic_snapshot_fingerprints(
+        rows,
+        branch="main",
+        base_sha="abc123def456",
+        step_ids=["step-1", "step-2"],
+    )
+    second_pass = [row.id for row in rows]
+
+    assert first_pass == second_pass
+    assert first_pass[0].startswith("snap_")
+    assert first_pass[1].startswith("snap_")
+    assert first_pass[0] != first_pass[1]
+
+
+def test_apply_deterministic_snapshot_fingerprints_changes_with_inputs(tmp_path):
+    row = snapshot_store.SnapshotRow(
+        id="snap_placeholder",
+        user_id="user_123",
+        name="A",
+        data={"k": 1},
+        tags=[],
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    ).validate()
+
+    snapshot_store.apply_deterministic_snapshot_fingerprints(
+        [row],
+        branch="main",
+        base_sha="abc123def456",
+        step_ids=["step-1"],
+    )
+    id_main = row.id
+
+    snapshot_store.apply_deterministic_snapshot_fingerprints(
+        [row],
+        branch="feature",
+        base_sha="abc123def456",
+        step_ids=["step-1"],
+    )
+    id_feature = row.id
+
+    snapshot_store.apply_deterministic_snapshot_fingerprints(
+        [row],
+        branch="main",
+        base_sha="zzz999",
+        step_ids=["step-1"],
+    )
+    id_sha = row.id
+
+    snapshot_store.apply_deterministic_snapshot_fingerprints(
+        [row],
+        branch="main",
+        base_sha="abc123def456",
+        step_ids=["step-2"],
+    )
+    id_step = row.id
+
+    assert id_main != id_feature
+    assert id_main != id_sha
+    assert id_main != id_step

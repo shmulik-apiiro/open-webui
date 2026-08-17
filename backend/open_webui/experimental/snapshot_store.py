@@ -2,6 +2,8 @@ import json
 import logging
 import re
 import tarfile
+import hmac
+from base64 import urlsafe_b64encode
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -201,6 +203,20 @@ def _write_rows(workspace_file: str | Path, rows: list[SnapshotRow]) -> None:
     payload = [row.validate().to_dict() for row in rows]
     with path.open("w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def apply_deterministic_snapshot_fingerprints(
+    rows: list[SnapshotRow], *, branch: str, base_sha: str, step_ids: list[str]
+) -> None:
+    branch = _validate_identifier(branch, "branch", _ID_PATTERN, 64)
+    base_sha = _validate_identifier(base_sha, "base_sha", _ID_PATTERN, 64)
+    canonical_steps = [_validate_identifier(step_id, "step_id", _ID_PATTERN, 64) for step_id in step_ids]
+    canonical_steps.sort()
+    context = f"{branch}\n{base_sha}\n{','.join(canonical_steps)}".encode("utf-8")
+    for row in rows:
+        row.id = "snap_" + urlsafe_b64encode(hmac.digest(context, row.user_id.encode("utf-8"), "sha256"))[
+            :24
+        ].decode("ascii").rstrip("=")
 
 
 def _resume_payload_file(workspace_dir: str | Path) -> Path:
