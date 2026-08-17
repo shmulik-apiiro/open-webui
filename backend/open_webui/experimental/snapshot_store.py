@@ -7,6 +7,8 @@ import tarfile
 from typing import Any
 from uuid import uuid4
 
+RESUME_PAYLOAD_FILE_NAME = "resume_payload.json"
+
 
 @dataclass
 class SnapshotRow:
@@ -41,6 +43,23 @@ def save_snapshot_rows(workspace_file: str | Path, rows: list[SnapshotRow]) -> N
         json.dumps([asdict(row) for row in rows], ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+
+def save_resume_payload(workspace_dir: str | Path, payload: dict[str, Any]) -> None:
+    path = Path(workspace_dir) / RESUME_PAYLOAD_FILE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def load_resume_payload(workspace_dir: str | Path) -> dict[str, Any] | None:
+    path = Path(workspace_dir) / RESUME_PAYLOAD_FILE_NAME
+    if not path.exists():
+        return None
+
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def create_snapshot_row(

@@ -5,8 +5,10 @@ from open_webui.experimental.snapshot_store import (
     create_snapshot_row,
     get_snapshot_row,
     import_snapshot_rows_from_archive,
+    load_resume_payload,
     list_snapshot_rows,
     query_snapshot_rows,
+    save_resume_payload,
     save_snapshot_rows,
     load_snapshot_rows,
     update_snapshot_row,
@@ -263,3 +265,26 @@ def test_query_snapshot_rows_supports_limit_and_offset(tmp_path):
         workspace_file, filter_expression="Filtered row", offset=1
     )
     assert [row.id for row in no_limit] == ["snapshot-2", "snapshot-3"]
+
+
+def test_save_and_load_resume_payload_round_trip(tmp_path):
+    workspace_dir = tmp_path / "workspace"
+    payload = {
+        "selected_workspace_id": "workspace-1",
+        "selected_snapshot_id": "snapshot-2",
+        "selected_file_ids": ["file-1", "file-2"],
+        "view": {"tab": "files", "expanded": True},
+    }
+
+    save_resume_payload(workspace_dir, payload)
+    loaded = load_resume_payload(workspace_dir)
+
+    assert loaded == payload
+
+
+def test_load_resume_payload_returns_none_when_missing(tmp_path):
+    workspace_dir = tmp_path / "workspace"
+
+    loaded = load_resume_payload(workspace_dir)
+
+    assert loaded is None
