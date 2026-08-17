@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import hashlib
 import json
 from pathlib import Path
 import tarfile
@@ -25,6 +26,16 @@ class SnapshotImportSummary:
     added: int = 0
     updated: int = 0
     skipped: int = 0
+
+
+def update_snapshot_row_fingerprints(
+    rows: list[SnapshotRow], *, branch: str, base_sha: str, step_ids: list[str]
+) -> None:
+    serialized_step_ids = json.dumps(step_ids, ensure_ascii=False, separators=(",", ":"))
+    digest_source = f"{branch}\n{base_sha}\n{serialized_step_ids}"
+    fingerprint = hashlib.sha256(digest_source.encode("utf-8")).hexdigest()
+    for index, row in enumerate(rows):
+        rows[index] = replace(row, id=fingerprint)
 
 
 def load_snapshot_rows(workspace_file: str | Path) -> list[SnapshotRow]:

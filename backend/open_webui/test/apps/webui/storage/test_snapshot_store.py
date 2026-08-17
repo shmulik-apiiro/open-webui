@@ -11,6 +11,7 @@ from open_webui.experimental.snapshot_store import (
     save_resume_payload,
     save_snapshot_rows,
     load_snapshot_rows,
+    update_snapshot_row_fingerprints,
     update_snapshot_row,
     SnapshotRow,
 )
@@ -288,3 +289,97 @@ def test_load_resume_payload_returns_none_when_missing(tmp_path):
     loaded = load_resume_payload(workspace_dir)
 
     assert loaded is None
+
+
+def test_update_snapshot_row_fingerprints_is_deterministic_for_repeated_inputs():
+    rows_one = [
+        SnapshotRow(
+            id="snapshot-a",
+            workspace_id="workspace-1",
+            title="Row A",
+            content={"step": 1},
+            created_at="2026-08-17T10:00:00Z",
+            updated_at="2026-08-17T10:00:00Z",
+        ),
+        SnapshotRow(
+            id="snapshot-b",
+            workspace_id="workspace-1",
+            title="Row B",
+            content={"step": 2},
+            created_at="2026-08-17T10:01:00Z",
+            updated_at="2026-08-17T10:01:00Z",
+        ),
+    ]
+    rows_two = [
+        SnapshotRow(
+            id="other-a",
+            workspace_id="workspace-2",
+            title="Other A",
+            content={"k": "v"},
+            created_at="2026-08-17T11:00:00Z",
+            updated_at="2026-08-17T11:00:00Z",
+        ),
+        SnapshotRow(
+            id="other-b",
+            workspace_id="workspace-2",
+            title="Other B",
+            content={"k": "w"},
+            created_at="2026-08-17T11:01:00Z",
+            updated_at="2026-08-17T11:01:00Z",
+        ),
+    ]
+
+    update_snapshot_row_fingerprints(
+        rows_one,
+        branch="feature/snapshot",
+        base_sha="abc123",
+        step_ids=["step-1", "step-2"],
+    )
+    update_snapshot_row_fingerprints(
+        rows_two,
+        branch="feature/snapshot",
+        base_sha="abc123",
+        step_ids=["step-1", "step-2"],
+    )
+
+    assert rows_one[0].id == rows_one[1].id
+    assert rows_two[0].id == rows_two[1].id
+    assert rows_one[0].id == rows_two[0].id
+
+
+def test_update_snapshot_row_fingerprints_changes_with_input():
+    rows_a = [
+        SnapshotRow(
+            id="snapshot-a",
+            workspace_id="workspace-1",
+            title="Row A",
+            content={"step": 1},
+            created_at="2026-08-17T10:00:00Z",
+            updated_at="2026-08-17T10:00:00Z",
+        )
+    ]
+    rows_b = [
+        SnapshotRow(
+            id="snapshot-b",
+            workspace_id="workspace-1",
+            title="Row B",
+            content={"step": 2},
+            created_at="2026-08-17T10:01:00Z",
+            updated_at="2026-08-17T10:01:00Z",
+        )
+    ]
+
+    update_snapshot_row_fingerprints(
+        rows_a,
+        branch="feature/snapshot",
+        base_sha="abc123",
+        step_ids=["step-1", "step-2"],
+    )
+    update_snapshot_row_fingerprints(
+        rows_b,
+        branch="feature/snapshot",
+        base_sha="abc124",
+        step_ids=["step-1", "step-2"],
+    )
+
+    assert rows_a[0].id != rows_b[0].id
