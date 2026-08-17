@@ -158,3 +158,85 @@ def test_import_snapshots_from_archive_rejects_other_user(tmp_path):
         assert False, "Expected PermissionError"
     except PermissionError:
         pass
+
+
+def test_query_snapshots_filters_and_pages(tmp_path):
+    workspace_file = tmp_path / "snapshots.json"
+    snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_123",
+        name="Alpha Report",
+        data={"topic": "a"},
+        tags=["team-a"],
+    )
+    snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_123",
+        name="Beta Report",
+        data={"topic": "b"},
+        tags=["team-b"],
+    )
+    snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_123",
+        name="Gamma Report",
+        data={"topic": "c"},
+        tags=["team-a", "urgent"],
+    )
+    snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_999",
+        name="Other User Report",
+        data={"topic": "x"},
+        tags=["team-a"],
+    )
+
+    filtered = snapshot_store.query_snapshots(
+        workspace_file,
+        "user_123",
+        filter_expression='name~"Report"',
+        limit=2,
+        offset=1,
+    )
+    assert len(filtered) == 2
+    assert [row.name for row in filtered] == ["Beta Report", "Gamma Report"]
+
+    tag_filtered = snapshot_store.query_snapshots(
+        workspace_file,
+        "user_123",
+        filter_expression="tags==team-a",
+    )
+    assert [row.name for row in tag_filtered] == ["Alpha Report", "Gamma Report"]
+
+
+def test_query_snapshots_rejects_invalid_filter_and_paging(tmp_path):
+    workspace_file = tmp_path / "snapshots.json"
+    snapshot_store.create_snapshot(
+        workspace_file=workspace_file,
+        user_id="user_123",
+        name="Safe Snapshot",
+        data={"topic": "safe"},
+        tags=["safe"],
+    )
+
+    for bad_filter in (
+        "name;DROP TABLE snapshots",
+        "data==x",
+        "name===x",
+    ):
+        try:
+            snapshot_store.query_snapshots(
+                workspace_file,
+                "user_123",
+                filter_expression=bad_filter,
+            )
+            assert False, f"Expected ValueError for {bad_filter}"
+        except ValueError:
+            pass
+
+    for kwargs in ({"limit": -1}, {"limit": 1001}, {"offset": -1}):
+        try:
+            snapshot_store.query_snapshots(workspace_file, "user_123", **kwargs)
+            assert False, f"Expected ValueError for {kwargs}"
+        except ValueError:
+            pass

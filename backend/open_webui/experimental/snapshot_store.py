@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import tarfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ log = logging.getLogger(__name__)
 _ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _USER_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@:-]{0,127}$")
 _PII_KEYS = {"email", "phone", "ssn", "address", "name", "full_name"}
+_SAFE_FILTER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*(==|!=|>=|<=|>|<|~)\s*(.+)$")
 
 
 def _utc_now_iso() -> str:
@@ -69,6 +71,65 @@ def _validate_iso_timestamp(value: str, field_name: str) -> str:
     except ValueError as exc:
         raise ValueError(f"{field_name} must be a valid ISO timestamp") from exc
     return value
+
+
+def _parse_filter_expression(filter_expression: str) -> tuple[str, str, str]:
+    if not isinstance(filter_expression, str):
+        raise ValueError("filter expression must be a string")
+    expression = filter_expression.strip()
+    if not expression:
+        raise ValueError("filter expression must not be empty")
+    if len(expression) > 512:
+        raise ValueError("filter expression is too long")
+    match = _SAFE_FILTER_PATTERN.fullmatch(expression)
+    if match is None:
+        raise ValueError("filter expression format is invalid")
+    field_name = match.group(1)
+    operator = match.group(2)
+    raw_value = match.group(3).strip()
+    if raw_value.startswith(("'", '"')) and raw_value.endswith(("'", '"')) and len(raw_value) >= 2:
+        raw_value = raw_value[1:-1]
+    if len(raw_value) > 256:
+        raise ValueError("filter value is too long")
+    return field_name, operator, raw_value
+
+
+def _build_filter_predicate(filter_expression: str) -> Callable[[SnapshotRow], bool]:
+    field_name, operator, raw_value = _parse_filter_expression(filter_expression)
+    allowed_fields = {"id", "user_id", "name", "created_at", "updated_at", "tags"}
+    if field_name not in allowed_fields:
+        raise ValueError("filter field is not allowed")
+
+    def _predicate(row: SnapshotRow) -> bool:
+        value: Any = getattr(row, field_name)
+        if field_name == "tags":
+            if operator == "==":
+                return raw_value in value
+            if operator == "!=":
+                return raw_value not in value
+            if operator == "~":
+                return any(raw_value in tag for tag in value)
+            raise ValueError("operator is not supported for tags")
+
+        if not isinstance(value, str):
+            raise ValueError("field value is not comparable")
+        if operator == "==":
+            return value == raw_value
+        if operator == "!=":
+            return value != raw_value
+        if operator == ">":
+            return value > raw_value
+        if operator == "<":
+            return value < raw_value
+        if operator == ">=":
+            return value >= raw_value
+        if operator == "<=":
+            return value <= raw_value
+        if operator == "~":
+            return raw_value in value
+        raise ValueError("operator is not supported")
+
+    return _predicate
 
 
 @dataclass(slots=True)
@@ -170,6 +231,36 @@ def list_snapshots(workspace_file: str | Path, user_id: str) -> list[SnapshotRow
     user_id = _validate_identifier(user_id, "user_id", _USER_ID_PATTERN, 128)
     rows = _read_rows(workspace_file)
     return [row for row in rows if row.user_id == user_id]
+
+
+def query_snapshots(
+    workspace_file: str | Path,
+    user_id: str,
+    *,
+    filter_expression: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[SnapshotRow]:
+    user_id = _validate_identifier(user_id, "user_id", _USER_ID_PATTERN, 128)
+    if limit is not None:
+        if not isinstance(limit, int):
+            raise ValueError("limit must be an integer")
+        if limit < 0 or limit > 1000:
+            raise ValueError("limit is out of range")
+    if not isinstance(offset, int):
+        raise ValueError("offset must be an integer")
+    if offset < 0:
+        raise ValueError("offset must be non-negative")
+
+    rows = [row for row in _read_rows(workspace_file) if row.user_id == user_id]
+    if filter_expression is not None:
+        predicate = _build_filter_predicate(filter_expression)
+        rows = [row for row in rows if predicate(row)]
+    if offset:
+        rows = rows[offset:]
+    if limit is not None:
+        rows = rows[:limit]
+    return rows
 
 
 def get_snapshot(workspace_file: str | Path, snapshot_id: str, user_id: str) -> SnapshotRow:
