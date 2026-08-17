@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
+import tarfile
 from typing import Any
 from uuid import uuid4
 
@@ -15,6 +16,13 @@ class SnapshotRow:
     content: dict[str, Any]
     created_at: str
     updated_at: str
+
+
+@dataclass
+class SnapshotImportSummary:
+    added: int = 0
+    updated: int = 0
+    skipped: int = 0
 
 
 def load_snapshot_rows(workspace_file: str | Path) -> list[SnapshotRow]:
@@ -92,3 +100,45 @@ def update_snapshot_row(
         save_snapshot_rows(workspace_file, rows)
         return updated_row
     return None
+
+
+def import_snapshot_rows_from_archive(
+    workspace_file: str | Path, archive_file: str | Path
+) -> SnapshotImportSummary:
+    existing_rows = load_snapshot_rows(workspace_file)
+    rows_by_id = {row.id: row for row in existing_rows}
+    summary = SnapshotImportSummary()
+
+    with tarfile.open(Path(archive_file), mode="r:gz") as archive:
+        for member in archive.getmembers():
+            if not member.isfile() or not member.name.endswith(".json"):
+                continue
+
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                continue
+
+            imported_payload = json.loads(extracted.read().decode("utf-8"))
+            imported_rows = (
+                imported_payload
+                if isinstance(imported_payload, list)
+                else [imported_payload]
+            )
+
+            for row_data in imported_rows:
+                imported_row = SnapshotRow(**row_data)
+                existing_row = rows_by_id.get(imported_row.id)
+                if existing_row is None:
+                    rows_by_id[imported_row.id] = imported_row
+                    summary.added += 1
+                    continue
+
+                if existing_row == imported_row:
+                    summary.skipped += 1
+                    continue
+
+                rows_by_id[imported_row.id] = imported_row
+                summary.updated += 1
+
+    save_snapshot_rows(workspace_file, list(rows_by_id.values()))
+    return summary
