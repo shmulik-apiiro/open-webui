@@ -6,6 +6,7 @@ from open_webui.experimental.snapshot_store import (
     get_snapshot_row,
     import_snapshot_rows_from_archive,
     list_snapshot_rows,
+    query_snapshot_rows,
     save_snapshot_rows,
     load_snapshot_rows,
     update_snapshot_row,
@@ -180,3 +181,85 @@ def test_import_snapshot_rows_from_archive_merges_by_row_id(tmp_path):
     assert rows_by_id["snapshot-1"].title == "Updated title"
     assert rows_by_id["snapshot-1"].content == {"message": "after"}
     assert rows_by_id["snapshot-3"].title == "Brand new"
+
+
+def test_query_snapshot_rows_filters_by_free_form_expression(tmp_path):
+    workspace_file = tmp_path / "workspace" / "snapshots.json"
+    save_snapshot_rows(
+        workspace_file,
+        [
+            SnapshotRow(
+                id="snapshot-1",
+                workspace_id="workspace-1",
+                title="Alpha release",
+                content={"message": "hello world", "tag": "alpha"},
+                created_at="2026-08-17T10:00:00Z",
+                updated_at="2026-08-17T10:00:00Z",
+            ),
+            SnapshotRow(
+                id="snapshot-2",
+                workspace_id="workspace-2",
+                title="Beta release",
+                content={"message": "goodbye", "tag": "beta"},
+                created_at="2026-08-17T10:05:00Z",
+                updated_at="2026-08-17T10:05:00Z",
+            ),
+        ],
+    )
+
+    by_title = query_snapshot_rows(workspace_file, filter_expression="Alpha")
+    assert [row.id for row in by_title] == ["snapshot-1"]
+
+    by_content = query_snapshot_rows(workspace_file, filter_expression="beta")
+    assert [row.id for row in by_content] == ["snapshot-2"]
+
+    missing = query_snapshot_rows(workspace_file, filter_expression="does-not-exist")
+    assert missing == []
+
+
+def test_query_snapshot_rows_supports_limit_and_offset(tmp_path):
+    workspace_file = tmp_path / "workspace" / "snapshots.json"
+    save_snapshot_rows(
+        workspace_file,
+        [
+            SnapshotRow(
+                id="snapshot-1",
+                workspace_id="workspace-1",
+                title="Filtered row 1",
+                content={"group": "set-a"},
+                created_at="2026-08-17T10:00:00Z",
+                updated_at="2026-08-17T10:00:00Z",
+            ),
+            SnapshotRow(
+                id="snapshot-2",
+                workspace_id="workspace-1",
+                title="Filtered row 2",
+                content={"group": "set-a"},
+                created_at="2026-08-17T10:01:00Z",
+                updated_at="2026-08-17T10:01:00Z",
+            ),
+            SnapshotRow(
+                id="snapshot-3",
+                workspace_id="workspace-1",
+                title="Filtered row 3",
+                content={"group": "set-a"},
+                created_at="2026-08-17T10:02:00Z",
+                updated_at="2026-08-17T10:02:00Z",
+            ),
+        ],
+    )
+
+    first_page = query_snapshot_rows(
+        workspace_file, filter_expression="Filtered row", limit=2, offset=0
+    )
+    assert [row.id for row in first_page] == ["snapshot-1", "snapshot-2"]
+
+    second_page = query_snapshot_rows(
+        workspace_file, filter_expression="Filtered row", limit=2, offset=2
+    )
+    assert [row.id for row in second_page] == ["snapshot-3"]
+
+    no_limit = query_snapshot_rows(
+        workspace_file, filter_expression="Filtered row", offset=1
+    )
+    assert [row.id for row in no_limit] == ["snapshot-2", "snapshot-3"]

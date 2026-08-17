@@ -71,6 +71,27 @@ def list_snapshot_rows(workspace_file: str | Path) -> list[SnapshotRow]:
     return load_snapshot_rows(workspace_file)
 
 
+def query_snapshot_rows(
+    workspace_file: str | Path,
+    *,
+    filter_expression: str,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[SnapshotRow]:
+    filtered_rows = [
+        row
+        for row in load_snapshot_rows(workspace_file)
+        if filter_expression in json.dumps(asdict(row), ensure_ascii=False)
+    ]
+    if offset < 0:
+        offset = 0
+    if limit is not None and limit < 0:
+        limit = 0
+    if limit is None:
+        return filtered_rows[offset:]
+    return filtered_rows[offset : offset + limit]
+
+
 def get_snapshot_row(workspace_file: str | Path, snapshot_id: str) -> SnapshotRow | None:
     for row in load_snapshot_rows(workspace_file):
         if row.id == snapshot_id:
